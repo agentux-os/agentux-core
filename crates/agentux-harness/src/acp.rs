@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1 as acp;
-use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, ConnectionTo};
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -199,7 +200,7 @@ impl AcpSession {
         let replaying = Arc::new(AtomicBool::new(false));
         let replay = Arc::clone(&replaying);
         let builder = Client
-            .builder()
+            .v1()
             .name("agentux")
             .on_receive_notification(
                 async move |notification: acp::SessionNotification, _connection| {

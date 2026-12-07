@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-pub use agent_client_protocol::schema::v1 as acp;
-use agent_client_protocol::{Agent, ByteStreams, Client, ConnectionTo};
+use agent_client_protocol::v1::ConnectionTo;
+pub use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams, Client};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -262,7 +263,7 @@ pub fn spawn_with(
     let cwd: Arc<Mutex<PathBuf>> = Arc::default();
     let turn_token = Arc::new(Mutex::new(CancellationToken::new()));
     let agent = Agent
-        .builder()
+        .v1()
         .name("fake-agent")
         .on_receive_request(
             async move |request: acp::InitializeRequest, responder, _cx| {
