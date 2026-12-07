@@ -516,7 +516,7 @@ impl Engine {
 
     /// What each harness's sessions cost: today and over 7 days.
     fn usage(&self) -> Result<HashMap<String, HarnessUsage>> {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let midnight = now
             .start_of_day()
             .map_or(0, |t| t.timestamp().as_millisecond());
@@ -557,7 +557,7 @@ impl Engine {
         .await
         .unwrap_or_else(|_| Err(format!("{harness} did not answer within 120 seconds")));
         let seconds = started.elapsed().as_secs_f64();
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         let (ok, detail) = match answer {
             Ok(reply) if !reply.trim().is_empty() => (true, reply.trim().to_string()),
             Ok(_) => (false, format!("{harness} sent an empty answer")),
@@ -1715,7 +1715,7 @@ impl Engine {
         // The harness said it ran out: keep it out of use until its reset,
         // and run the step again (with another agent, or after the reset).
         let hit = {
-            let now = jiff::Zoned::now();
+            let now = jiff::ZonedDateTime::now();
             let found = match &outcome {
                 Err(message) => limits::parse(message, false, &now).map(|f| (f, message.clone())),
                 Ok(AgentOutcome::Done { summary: text })
@@ -2475,7 +2475,7 @@ fn until_text(limit: &HarnessLimit) -> String {
     let Ok(at) = jiff::Timestamp::from_millisecond(until) else {
         return String::new();
     };
-    let local = at.to_zoned(jiff::tz::TimeZone::system());
+    let local = at.to_zoned_datetime(jiff::tz::TimeZone::system());
     let when = local.strftime("%Y-%m-%d %H:%M %Z").to_string();
     if limit.until_known {
         format!(" until {when}")

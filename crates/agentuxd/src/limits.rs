@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use agentux_api::{HarnessLimit, LimitKind};
 use jiff::civil::{Date, Time};
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{Span, Timestamp, ZonedDateTime};
 use regex::Regex;
 
 /// A limit found in a harness's message.
@@ -92,7 +92,7 @@ static AT: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Finds a limit in `text`. `reply`: the text is a turn's reply rather than
 /// an error, so it must be short and use a limit notice's own words.
-pub fn parse(text: &str, reply: bool, now: &Zoned) -> Option<Found> {
+pub fn parse(text: &str, reply: bool, now: &ZonedDateTime) -> Option<Found> {
     if reply && text.trim().chars().count() > REPLY_MAX {
         return None;
     }
@@ -125,7 +125,7 @@ pub fn parse(text: &str, reply: bool, now: &Zoned) -> Option<Found> {
     })
 }
 
-fn resets(text: &str, now: &Zoned) -> Option<Timestamp> {
+fn resets(text: &str, now: &ZonedDateTime) -> Option<Timestamp> {
     if let Some(c) = EPOCH.captures(text) {
         return Timestamp::from_second(c[1].parse().ok()?).ok();
     }
@@ -182,23 +182,38 @@ fn resets(text: &str, now: &Zoned) -> Option<Timestamp> {
             let at = Date::new(year, month, day)
                 .ok()?
                 .to_datetime(time)
-                .to_zoned(tz.clone())
+                .to_zoned_datetime(tz.clone())
                 .ok()?;
             // `Jan 2` read in late December is next year's.
             if c.name("year").is_none() && at.timestamp() < now.timestamp() - Span::new().hours(24)
             {
                 let next = Date::new(year + 1, month, day).ok()?;
-                return Some(next.to_datetime(time).to_zoned(tz).ok()?.timestamp());
+                return Some(
+                    next.to_datetime(time)
+                        .to_zoned_datetime(tz)
+                        .ok()?
+                        .timestamp(),
+                );
             }
             Some(at.timestamp())
         }
         None => {
-            let today = local.date().to_datetime(time).to_zoned(tz.clone()).ok()?;
+            let today = local
+                .date()
+                .to_datetime(time)
+                .to_zoned_datetime(tz.clone())
+                .ok()?;
             if today.timestamp() > now.timestamp() {
                 Some(today.timestamp())
             } else {
                 let tomorrow = local.date().tomorrow().ok()?;
-                Some(tomorrow.to_datetime(time).to_zoned(tz).ok()?.timestamp())
+                Some(
+                    tomorrow
+                        .to_datetime(time)
+                        .to_zoned_datetime(tz)
+                        .ok()?
+                        .timestamp(),
+                )
             }
         }
     }
@@ -222,7 +237,7 @@ pub fn guess(kind: LimitKind) -> Option<Span> {
 }
 
 /// The limit to record for `harness` from what was found at `now`.
-pub fn limit(harness: &str, message: &str, found: Found, now: &Zoned) -> HarnessLimit {
+pub fn limit(harness: &str, message: &str, found: Found, now: &ZonedDateTime) -> HarnessLimit {
     let guessed = guess(found.kind).and_then(|span| now.timestamp().checked_add(span).ok());
     // At least a minute: a reset time already past (a stale message, a
     // clock off) would retry the harness in a tight loop.
@@ -268,7 +283,7 @@ mod tests {
     use super::*;
 
     /// Tuesday 2026-10-20 10:00 in São Paulo (UTC-3).
-    fn now() -> Zoned {
+    fn now() -> ZonedDateTime {
         "2026-10-20T10:00:00-03:00[America/Sao_Paulo]"
             .parse()
             .unwrap()
@@ -279,7 +294,7 @@ mod tests {
         found
             .resets
             .map(|t| {
-                t.to_zoned(TimeZone::get("America/Sao_Paulo").unwrap())
+                t.to_zoned_datetime(TimeZone::get("America/Sao_Paulo").unwrap())
                     .to_string()
             })
             .unwrap_or_default()

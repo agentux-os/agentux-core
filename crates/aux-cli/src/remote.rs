@@ -173,7 +173,7 @@ fn limit_line(limit: &agentux_api::HarnessLimit, now: i64) -> String {
             let left = (until - now).max(0) / 60_000;
             let when = jiff::Timestamp::from_millisecond(until)
                 .map(|t| {
-                    t.to_zoned(jiff::tz::TimeZone::system())
+                    t.to_zoned_datetime(jiff::tz::TimeZone::system())
                         .strftime("%Y-%m-%d %H:%M")
                         .to_string()
                 })
