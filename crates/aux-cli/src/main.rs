@@ -13,6 +13,7 @@ mod bus_stdio;
 mod exec;
 mod provision;
 mod remote;
+mod sonar;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -216,6 +217,8 @@ enum Command {
         #[arg(long)]
         harness: Option<String>,
     },
+    /// Run a read-only AgentUX Sonar & PQC readiness audit
+    Sonar(sonar::SonarArgs),
 }
 
 #[derive(Subcommand)]
@@ -394,6 +397,7 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         Command::Validate { path } => validate(&path),
+        Command::Sonar(args) => sonar::run(&args),
         Command::Worktree(command) => worktree(command),
         Command::Exec {
             harness,
@@ -987,6 +991,7 @@ fn remote(socket: Option<PathBuf>, command: Command) -> Result {
             | Command::Preferences { .. }
             | Command::Tools { .. }
             | Command::Provision(_)
+            | Command::Sonar(_)
             | Command::Worktree(_)
             | Command::Exec { .. }
             | Command::BusStdio(_)
