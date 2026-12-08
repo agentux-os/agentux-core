@@ -62,6 +62,8 @@ pub mod method {
     pub const SNAPSHOT_MATERIALIZE: &str = "snapshots.materialize";
     /// Read an existing immutable checkpoint binding after a restart.
     pub const SNAPSHOT_BINDING_GET: &str = "snapshots.binding_get";
+    /// The pinned pages of a checkpoint and their binding, while pinned.
+    pub const SNAPSHOT_GET: &str = "snapshots.get";
     pub const SESSIONS_LIST: &str = "sessions.list";
     pub const SESSIONS_PROMPT: &str = "sessions.prompt";
     pub const REQUESTS_LIST: &str = "requests.list";

@@ -407,6 +407,54 @@ async fn handle(engine: &Engine, method: &str, params: Value) -> Result<Value, r
                     .map_err(Error::from),
             )
         }
+        method::SNAPSHOT_GET => {
+            let request: rpc::SnapshotBindingRef = parse(params)?;
+            if request.organization_id.trim().is_empty()
+                || request.node_id.trim().is_empty()
+                || request.checkpoint_id.trim().is_empty()
+            {
+                return Err(rpc::Error::new(
+                    code::INVALID_PARAMS,
+                    "organizationId, nodeId, and checkpointId are required",
+                ));
+            }
+            to_value(
+                engine
+                    .store()
+                    .read(
+                        |tx| -> agentux_store::Result<Option<rpc::SnapshotMaterialization>> {
+                            let now = agentux_store::now_ms();
+                            let Some(binding) = tx.snapshot_binding(
+                                &request.organization_id,
+                                &request.node_id,
+                                &request.checkpoint_id,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            Ok(tx
+                                .snapshot_materialization(
+                                    &request.organization_id,
+                                    &request.node_id,
+                                    &request.checkpoint_id,
+                                    now,
+                                )?
+                                .map(|snapshot| rpc::SnapshotMaterialization {
+                                    organization_id: snapshot.organization_id,
+                                    node_id: snapshot.node_id,
+                                    checkpoint_id: snapshot.checkpoint_id,
+                                    snapshot_id: snapshot.snapshot_id,
+                                    captured_event_head: snapshot.captured_event_head,
+                                    created_at_ms: snapshot.created_at_ms,
+                                    expires_at_ms: snapshot.expires_at_ms,
+                                    high_water_sequence: binding.high_water_sequence,
+                                    payload: snapshot.payload,
+                                }))
+                        },
+                    )
+                    .map_err(Error::from),
+            )
+        }
         method::SNAPSHOT_BINDING_GET => {
             let request: rpc::SnapshotBindingRef = parse(params)?;
             if request.organization_id.trim().is_empty()

@@ -65,10 +65,62 @@ capability, but uses them only when Command accepted it together with
   immutable content, so it is neither recorded as a command lifecycle nor
   cached. Each chunk is checked against the protocol bounds before it is sent.
 
-Command only accepts what `node.hello` offers, and the gateway does not offer
-`artifact.lifecycle.v1` or `node.snapshot_checkpoint.v1` yet. They will be
-offered together once checkpoints are produced (Core #97), so until then no
-artifact activity or chunk leaves the node.
+`node.hello` offers `artifact.lifecycle.v1` and `node.snapshot_checkpoint.v1`
+together. Command accepts them only with their dependencies, so no artifact
+activity or chunk leaves the node unless checkpoints were accepted too.
+
+### Snapshot checkpoints
+
+When Command's event cursor has expired, it repairs its projections with an
+atomic node snapshot checkpoint (Protocol ADR 0016). The gateway serves
+`node.snapshot` only when Command accepted both `node.event_replay.v1` and
+`node.snapshot_checkpoint.v1`.
+
+1. **Capture and barrier.** The first request for a `checkpointId` captures
+   every Core projection source and the SQLite event head in one read
+   transaction (`snapshots.source_capture`). The serial event loop then
+   sequences every local event up to that head before it reads the
+   high-water sequence. The capture and `highWaterSequence` therefore name
+   the same boundary.
+2. **Pages.** The capture becomes the eleven AUXP inventories, sorted by entry
+   id, in pages of at most `pageSize` (≤ 100) entries and 1 MiB each.
+   - Only runs of the enrolled organization that Command started are included,
+     each with its `run.start` command, and with its sessions, gate and tasks.
+   - A session's working directory and the harness's own session id stay on
+     the node.
+   - Removals are not listed: the chain is a complete inventory, so what it
+     does not name is gone.
+   - With `artifact.lifecycle.v1`, only retrievable revisions are artifacts. A
+     pull-request link is left out.
+   - The chain is validated with `auxp::snapshot` before anything is stored.
+3. **Pinning.** The pages are pinned in Core's store for 20 minutes
+   (`snapshots.materialize`) before the first one is sent. A retry, a
+   `pageToken` request, or a request after a gateway restart serves those
+   exact pages (`snapshots.get`). Opening the same `checkpointId` with
+   another starting cursor or page size is `checkpoint_conflict`. A token for
+   pages that are no longer pinned is `snapshot_expired`.
+4. **Failures.** These are answered with the AUXP failure in `error.data`, and
+   nothing is ACKed:
+   - a source that is incomplete, such as a run that predates its command
+     record or damaged artifact content: `snapshot_unavailable`, retryable;
+   - a single entry over 1 MiB: `snapshot_entry_too_large`;
+   - more than 10 000 entries or 64 MiB: `snapshot_too_large`.
+5. **The checkpoint ACK.** `node.events.ack` with
+   `acknowledgementType: "snapshot_checkpoint"` and the `checkpointId` is
+   accepted only when all of these hold:
+   - every page of that checkpoint was served;
+   - its starting cursor is still the last accepted ACK;
+   - `throughSequence` is exactly its high-water sequence.
+
+   Otherwise it is refused with one of:
+   - `checkpoint_incomplete`;
+   - `stale_checkpoint`;
+   - `checkpoint_sequence_mismatch`.
+
+   An accepted ACK retires the outbox through the high-water sequence like an
+   event ACK. A `checkpointId` without that type, or that type without a
+   `checkpointId`, is invalid. Which pages went out is kept in the gateway
+   state file, so it survives a restart.
 
 The node-alert contract assigns enrolled alert relay and authenticated organization/node scoping to the gateway. The relay is implemented; selecting and connecting a concrete local alert producer remains tracked in Core #102. See the [node alert contract](node-alerts.md). The gateway does not derive alerts from heartbeat or harness polling; Command derives fleet presence separately.
 

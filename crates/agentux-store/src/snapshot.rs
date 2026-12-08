@@ -1,9 +1,9 @@
 //! Source inventory and durable storage primitives for node snapshot checkpoints.
 //!
-//! This module deliberately does not expose a wire checkpoint: required
-//! lifecycle producers and some gateway-owned inventories still lack an
-//! authoritative durable source, so complete checkpoint coverage cannot be
-//! claimed.
+//! The store captures every projection's durable source in one transaction
+//! and pins what the gateway builds from it; the AUXP pages themselves are
+//! built by the gateway (`agentux_gateway::checkpoint`), which owns the event
+//! sequence boundary.
 
 use std::time::Duration;
 
@@ -54,10 +54,12 @@ impl ProjectionKind {
         match self {
             Self::Approval | Self::Limit | Self::Run | Self::Session => SourceKind::Sourced,
             Self::Gate => SourceKind::Derived,
-            Self::Command | Self::Harness | Self::Node | Self::NodeAlert | Self::Task => {
-                SourceKind::Sourced
-            }
-            Self::Artifact => SourceKind::Unavailable,
+            Self::Artifact
+            | Self::Command
+            | Self::Harness
+            | Self::Node
+            | Self::NodeAlert
+            | Self::Task => SourceKind::Sourced,
         }
     }
 }
@@ -76,20 +78,17 @@ pub struct UnavailableProjection {
     pub reason: String,
 }
 
+/// Every projection has a durable source, so the gateway advertises
+/// `node.snapshot_checkpoint.v1` (core#97).
 pub const fn checkpoint_capability_enabled() -> bool {
-    false
+    true
 }
 
+/// Projections without a source in every installation. Each capture adds the
+/// ones its own state leaves incomplete (no committed node state yet, a run
+/// that predates the task producer, damaged artifact content, ...).
 pub fn unavailable_projections() -> Vec<UnavailableProjection> {
-    ProjectionKind::ALL.into_iter().filter_map(|kind| {
-        let reason = match kind {
-            ProjectionKind::Artifact => Some(
-                "generic artifact retrieval and producer inventory reconciliation are incomplete",
-            ),
-            _ => None,
-        }?;
-        Some(UnavailableProjection { kind, reason: reason.into() })
-    }).collect()
+    Vec::new()
 }
 
 pub type BusinessProjectionKind = SnapshotProjectionType;
@@ -203,8 +202,8 @@ impl BusinessProjection {
     }
 }
 
-/// Opaque immutable JSON bytes. This is intentionally not a protocol page;
-/// callers cannot claim coverage until every projection has a source.
+/// Opaque immutable JSON: the pinned pages of one checkpoint, as the
+/// gateway built them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterializedSnapshot {
     pub organization_id: String,

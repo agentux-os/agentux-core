@@ -1212,18 +1212,11 @@ fn business_projections_round_trip_update_tombstone_and_isolate_organizations() 
         assert!(tombstone.removed_at_sequence.unwrap() > 0);
     }
     let unavailable = snapshot::unavailable_projections();
-    assert!(
-        unavailable
-            .iter()
-            .any(|entry| entry.kind == snapshot::ProjectionKind::Artifact)
-    );
-    assert_eq!(
-        snapshot::ProjectionKind::Artifact.source_kind(),
-        snapshot::SourceKind::Unavailable
-    );
-    // Core-owned agent work is the only task producer, and the enrolled
-    // gateway the only Command lifecycle producer: both are connected.
+    // Core-owned agent work is the only task producer, the enrolled gateway
+    // the only Command lifecycle producer and the artifact registry the only
+    // artifact producer: all are connected.
     for kind in [
+        snapshot::ProjectionKind::Artifact,
         snapshot::ProjectionKind::Task,
         snapshot::ProjectionKind::Command,
     ] {
@@ -1833,7 +1826,7 @@ fn harness_limits_are_kept_until_their_time_or_cleared() {
     }
 }
 #[test]
-fn snapshot_source_marks_unsupported_projections_unavailable() {
+fn every_snapshot_projection_has_a_source_and_the_capability_is_on() {
     use crate::snapshot::{ProjectionKind, SourceKind};
 
     let sources = ProjectionKind::ALL.map(|kind| kind.source_kind());
@@ -1841,7 +1834,7 @@ fn snapshot_source_marks_unsupported_projections_unavailable() {
         sources,
         [
             SourceKind::Sourced,
-            SourceKind::Unavailable,
+            SourceKind::Sourced,
             SourceKind::Sourced,
             SourceKind::Derived,
             SourceKind::Sourced,
@@ -1853,7 +1846,8 @@ fn snapshot_source_marks_unsupported_projections_unavailable() {
             SourceKind::Sourced,
         ]
     );
-    assert!(!crate::snapshot::checkpoint_capability_enabled());
+    assert!(crate::snapshot::checkpoint_capability_enabled());
+    assert!(crate::snapshot::unavailable_projections().is_empty());
 }
 
 #[test]

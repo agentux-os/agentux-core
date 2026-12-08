@@ -258,6 +258,25 @@ impl Client {
             .await
     }
 
+    /// Reads a checkpoint's pinned materialization and its sequence binding,
+    /// or `None` once it expired or was never opened.
+    pub async fn snapshot_materialization(
+        &mut self,
+        organization_id: &str,
+        node_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Option<rpc::SnapshotMaterialization>, ClientError> {
+        self.call(
+            method::SNAPSHOT_GET,
+            &rpc::SnapshotBindingRef {
+                organization_id: organization_id.into(),
+                node_id: node_id.into(),
+                checkpoint_id: checkpoint_id.into(),
+            },
+        )
+        .await
+    }
+
     /// Reads the immutable sequence binding for checkpoint recovery.
     pub async fn snapshot_binding(
         &mut self,
