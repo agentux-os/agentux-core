@@ -1660,6 +1660,7 @@ impl Engine {
                         .map(|a| a.step)
                 });
                 let attempt = tx.start_attempt(&run_id, index, kind)?;
+                tx.start_task(&attempt, role_name)?;
                 record.run.activity = format!("{kind}: {role_name} ({}) is working", role.harness);
                 Ok((attempt, number, plan, feedback_from))
             })?
@@ -1817,6 +1818,8 @@ impl Engine {
                     match changes_loop {
                         Some(Loop { target, limit }) if round < limit => {
                             record.feedback = Some(comments);
+                            // Addressing the review is new work: new tasks.
+                            tx.begin_task_iteration(&run_id, target, index)?;
                             go_to(record, target);
                             record.run.activity = format!(
                                 "review round {round}/{limit} requested changes; back to {}",
@@ -1972,6 +1975,8 @@ impl Engine {
                 Some(Loop { target, limit }) if attempt_number < limit => {
                     record.loops.insert(index, attempt_number);
                     record.feedback = Some(failures);
+                    // Fixing the gate's failures is new work: new tasks.
+                    tx.begin_task_iteration(&run_id, target, index)?;
                     go_to(record, target);
                     record.run.activity = format!(
                         "gate failed (attempt {attempt_number}/{limit}); back to {}",

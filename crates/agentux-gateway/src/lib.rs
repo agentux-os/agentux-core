@@ -627,6 +627,7 @@ impl Messages {
                 session_id,
                 event: session_event,
             } => self.activity_from_session_event(event.seq, session_id, session_event),
+            EventBody::TaskChanged { task } => self.task_activity(task),
             // Generic artifacts are persisted locally, but their lifecycle is
             // not sent until authenticated retrieval is implemented and the
             // matching protocol capability can be advertised safely.
@@ -717,6 +718,61 @@ impl Messages {
         if activity.validate().is_err() {
             return None;
         }
+        let value = serde_json::to_value(activity).ok()?;
+        Some(self.event("execution.activity", json!({ "activity": value })))
+    }
+
+    /// A Core-owned task change as `execution.activity` (docs/task-activity.md).
+    /// Identity and actor come from Core's persisted task; the activity id
+    /// is the one Core committed, so a replay sends the same one.
+    fn task_activity(&mut self, task: &agentux_api::TaskActivity) -> Option<Value> {
+        if !self
+            .state
+            .accepted_capabilities
+            .iter()
+            .any(|capability| capability == "execution.activity.v1")
+            || task.organization_id != self.config.organization_id
+        {
+            return None;
+        }
+        let status = match task.status {
+            agentux_api::TaskStatus::Pending => auxp::activity::TaskStatus::Pending,
+            agentux_api::TaskStatus::Running => auxp::activity::TaskStatus::Running,
+            agentux_api::TaskStatus::Blocked => auxp::activity::TaskStatus::Blocked,
+            agentux_api::TaskStatus::Completed => auxp::activity::TaskStatus::Completed,
+            agentux_api::TaskStatus::Failed => auxp::activity::TaskStatus::Failed,
+            agentux_api::TaskStatus::Cancelled => auxp::activity::TaskStatus::Cancelled,
+        };
+        let summary = task.summary.clone();
+        let kind = match task.change {
+            agentux_api::TaskChange::Created => ActivityKind::TaskCreated {
+                task_name: task.task_name.clone(),
+                status,
+                summary,
+            },
+            agentux_api::TaskChange::StatusChanged => {
+                ActivityKind::TaskStatusChanged { status, summary }
+            }
+            agentux_api::TaskChange::Completed => ActivityKind::TaskCompleted { summary },
+            agentux_api::TaskChange::Failed => ActivityKind::TaskFailed { summary },
+        };
+        let activity = Activity {
+            schema_version: ACTIVITY_SCHEMA_VERSION.into(),
+            activity_id: task.activity_id.clone(),
+            mission_id: task.mission_id.clone(),
+            run_id: task.run_id.clone(),
+            agent_id: task.agent_id.clone(),
+            role_id: task.role_id.clone(),
+            session_id: task.session_id.clone(),
+            task_id: Some(task.task_id.clone()),
+            parent_task_id: None,
+            attempt: Some(task.attempt),
+            causation_id: None,
+            delegation_id: None,
+            tool_call_id: None,
+            kind,
+        };
+        activity.validate().ok()?;
         let value = serde_json::to_value(activity).ok()?;
         Some(self.event("execution.activity", json!({ "activity": value })))
     }
@@ -1607,6 +1663,83 @@ mod tests {
         assert_eq!(removed_message["params"]["sequence"], 3);
         assert_eq!(removed_message["params"]["alert"]["kind"], "removed");
         auxp::validate(&removed_message).unwrap();
+    }
+
+    #[test]
+    fn core_task_changes_are_task_activity_with_their_committed_ids() {
+        let mut messages = Messages::new(config(), None).unwrap();
+        let task = |change, status| agentux_api::TaskActivity {
+            activity_id: "task-run-1-a1b2c3d4-2".into(),
+            organization_id: messages_org(),
+            mission_id: "mission-1".into(),
+            run_id: "command-run-1".into(),
+            task_id: "task-run-1-a1b2c3d4".into(),
+            agent_id: "agent-5e6f7a8b".into(),
+            role_id: "implementer".into(),
+            session_id: Some("session-1".into()),
+            attempt: 2,
+            change,
+            status,
+            task_name: "implement".into(),
+            summary: "Core retried the implement step".into(),
+        };
+        let event = |task| Event {
+            seq: 7,
+            at: 0,
+            run_id: Some("local-run".into()),
+            body: EventBody::TaskChanged { task },
+        };
+        use agentux_api::{TaskChange, TaskStatus};
+        let running = event(task(TaskChange::StatusChanged, TaskStatus::Running));
+        assert!(
+            messages.from_event(&running).is_none(),
+            "nothing before Command accepts execution.activity.v1"
+        );
+        messages
+            .state
+            .accepted_capabilities
+            .push("execution.activity.v1".into());
+
+        let message = messages.from_event(&running).unwrap();
+        assert_eq!(message["method"], "execution.activity");
+        let activity = &message["params"]["activity"];
+        assert_eq!(activity["type"], "task_status_changed");
+        assert_eq!(activity["status"], "running");
+        assert_eq!(activity["activityId"], "task-run-1-a1b2c3d4-2");
+        assert_eq!(activity["taskId"], "task-run-1-a1b2c3d4");
+        assert_eq!(activity["agentId"], "agent-5e6f7a8b");
+        assert_eq!(activity["roleId"], "implementer");
+        assert_eq!(activity["sessionId"], "session-1");
+        assert_eq!(activity["attempt"], 2);
+        assert_eq!(activity["runId"], "command-run-1");
+        assert!(
+            activity.get("organizationId").is_none(),
+            "scope is the session's"
+        );
+        let parsed: Activity = serde_json::from_value(activity.clone()).unwrap();
+        parsed.validate().unwrap();
+
+        for (change, status, kind) in [
+            (TaskChange::Created, TaskStatus::Running, "task_created"),
+            (
+                TaskChange::Completed,
+                TaskStatus::Completed,
+                "task_completed",
+            ),
+            (TaskChange::Failed, TaskStatus::Failed, "task_failed"),
+        ] {
+            let message = messages.from_event(&event(task(change, status))).unwrap();
+            assert_eq!(message["params"]["activity"]["type"], kind);
+        }
+
+        // Another organization's task never leaves this node's session.
+        let mut foreign = task(TaskChange::Created, TaskStatus::Running);
+        foreign.organization_id = "org-other".into();
+        assert!(messages.from_event(&event(foreign)).is_none());
+    }
+
+    fn messages_org() -> String {
+        config().organization_id
     }
 
     #[test]

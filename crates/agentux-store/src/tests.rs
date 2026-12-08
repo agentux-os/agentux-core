@@ -1,4 +1,5 @@
 use super::*;
+use agentux_api::{TaskChange, TaskStatus};
 
 fn sample_run(project_id: &str) -> RunRecord {
     let now = now_ms();
@@ -1143,12 +1144,17 @@ fn business_projections_round_trip_update_tombstone_and_isolate_organizations() 
     let unavailable = snapshot::unavailable_projections();
     for kind in [
         snapshot::ProjectionKind::Artifact,
-        snapshot::ProjectionKind::Task,
         snapshot::ProjectionKind::Command,
     ] {
         assert!(unavailable.iter().any(|entry| entry.kind == kind));
         assert_eq!(kind.source_kind(), snapshot::SourceKind::Unavailable);
     }
+    // Core-owned agent work is the only task producer, and it is connected.
+    assert!(
+        !unavailable
+            .iter()
+            .any(|entry| entry.kind == snapshot::ProjectionKind::Task)
+    );
 }
 
 #[test]
@@ -1247,6 +1253,9 @@ fn migration_11_preserves_version_10_rows_and_scopes_projection_ids_by_org() {
              DROP TABLE artifact_revisions;
              DROP TABLE artifact_sources;
              DROP TABLE artifacts;
+             DROP TABLE core_task_producer;
+             DROP TABLE core_task_iterations;
+             DROP TABLE core_tasks;
              PRAGMA user_version = 10;",
         )
         .unwrap();
@@ -1765,7 +1774,7 @@ fn snapshot_source_marks_unsupported_projections_unavailable() {
             SourceKind::Sourced,
             SourceKind::Sourced,
             SourceKind::Sourced,
-            SourceKind::Unavailable,
+            SourceKind::Sourced,
         ]
     );
     assert!(!crate::snapshot::checkpoint_capability_enabled());
@@ -2014,4 +2023,149 @@ fn a_healthy_first_inventory_reports_an_empty_but_complete_alert_inventory() {
             .iter()
             .any(|entry| entry.kind == snapshot::ProjectionKind::NodeAlert)
     );
+}
+
+#[test]
+fn an_agent_task_binds_its_session_and_pauses_while_a_person_decides() {
+    let store = Store::open_in_memory().unwrap();
+    let project = store
+        .write(|tx| tx.register_project("app", "/src/app"))
+        .unwrap();
+    let mut record = sample_run(&project.id);
+    record.run.origin = Some(agentux_api::RunOrigin {
+        organization_id: "org-a".into(),
+        mission_id: "mission-a".into(),
+        command_run_id: "command-run-a".into(),
+        definition_version: None,
+    });
+    let run_id = record.run.id.clone();
+    store.write(|tx| tx.insert_run(&record)).unwrap();
+
+    let attempt = store
+        .write(|tx| {
+            let attempt = tx.start_attempt(&run_id, 0, StepKind::Implement)?;
+            tx.start_task(&attempt, "implementer")?;
+            Ok::<_, Error>(attempt)
+        })
+        .unwrap();
+    let task = || store.read(|tx| tx.tasks_of_run(&run_id)).unwrap().remove(0);
+    assert_eq!(
+        (task().status, task().session_id),
+        (TaskStatus::Running, None)
+    );
+
+    let session = Session {
+        id: "s1".into(),
+        run_id: run_id.clone(),
+        project_id: project.id.clone(),
+        role: "implementer".into(),
+        harness: "opencode".into(),
+        model: None,
+        state: SessionState::Active,
+        cwd: "/src/app.worktrees/x".into(),
+        usage: SessionUsage::default(),
+        started_at: now_ms(),
+        updated_at: now_ms(),
+        ended_at: None,
+        vendor_session_id: None,
+    };
+    store.write(|tx| tx.insert_session(&session)).unwrap();
+    assert_eq!(task().session_id.as_deref(), Some("s1"));
+
+    let ask = |kind| {
+        store
+            .write(|tx| {
+                tx.create_request(NewRequest {
+                    kind,
+                    run_id: run_id.clone(),
+                    project_id: project.id.clone(),
+                    step_index: 0,
+                    step: StepKind::Implement,
+                    title: "May I?".into(),
+                    detail: "run the migration".into(),
+                    session_id: Some("s1".into()),
+                    options: Vec::new(),
+                })
+            })
+            .unwrap()
+    };
+    let permission = ask(RequestKind::Permission);
+    let question = ask(RequestKind::Question);
+    assert_eq!(task().status, TaskStatus::Blocked, "waits for a person");
+    store
+        .write(|tx| tx.resolve_request(&permission.id, RequestStatus::Approved, None))
+        .unwrap();
+    assert_eq!(task().status, TaskStatus::Blocked, "a question still waits");
+    store
+        .write(|tx| tx.resolve_request(&question.id, RequestStatus::Approved, Some("yes")))
+        .unwrap();
+    assert_eq!(task().status, TaskStatus::Running, "the same task resumes");
+
+    store
+        .write(|tx| tx.finish_attempt(attempt.id, AttemptStatus::Succeeded, Some("ok")))
+        .unwrap();
+    let done = task();
+    assert_eq!((done.status, done.attempt), (TaskStatus::Completed, 1));
+    let changes: Vec<(TaskChange, TaskStatus)> = store
+        .read(|tx| tx.events_since(0, Some(&run_id)))
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.body {
+            EventBody::TaskChanged { task } => Some((task.change, task.status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (TaskChange::Created, TaskStatus::Running),
+            (TaskChange::StatusChanged, TaskStatus::Running),
+            (TaskChange::StatusChanged, TaskStatus::Blocked),
+            (TaskChange::StatusChanged, TaskStatus::Running),
+            (TaskChange::Completed, TaskStatus::Completed),
+        ]
+    );
+}
+
+#[test]
+fn tasks_stay_unavailable_while_a_run_from_before_the_producer_is_active() {
+    let store = Store::open_in_memory().unwrap();
+    let project = store
+        .write(|tx| tx.register_project("app", "/src/app"))
+        .unwrap();
+    let mut record = sample_run(&project.id);
+    record.run.origin = Some(agentux_api::RunOrigin {
+        organization_id: "org-a".into(),
+        mission_id: "mission-a".into(),
+        command_run_id: "command-run-a".into(),
+        definition_version: None,
+    });
+    store.write(|tx| tx.insert_run(&record)).unwrap();
+    let task_unavailable = |org: &str| {
+        store
+            .read(|tx| tx.capture_checkpoint_sources(org, 0))
+            .unwrap()
+            .unavailable
+            .iter()
+            .any(|entry| entry.kind == snapshot::ProjectionKind::Task)
+    };
+
+    // Its implement step started before this version installed the producer.
+    store
+        .write(|tx| {
+            tx.start_attempt(&record.run.id, 0, StepKind::Implement)?;
+            tx.tx
+                .execute("UPDATE core_task_producer SET first_attempt_id = 1000", [])?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert!(task_unavailable("org-a"), "that work has no task identity");
+    assert!(
+        !task_unavailable("org-b"),
+        "other organizations are not affected"
+    );
+
+    record.run.status = RunStatus::Done;
+    store.write(|tx| tx.save_run(&mut record)).unwrap();
+    assert!(!task_unavailable("org-a"), "complete once that run ended");
 }

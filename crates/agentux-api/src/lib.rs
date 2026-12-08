@@ -637,6 +637,60 @@ pub struct ArtifactActivity {
     pub summary: String,
 }
 
+string_enum!(
+    /// What happened to a task, as one AUXP task activity: `completed` is
+    /// the one success event and `failed` the one terminal failure event.
+    TaskChange {
+        Created => "created",
+        StatusChanged => "status_changed",
+        Completed => "completed",
+        Failed => "failed",
+    }
+);
+
+string_enum!(
+    /// The status of a task (AUXP `TaskStatus`).
+    TaskStatus {
+        Pending => "pending",
+        Running => "running",
+        Blocked => "blocked",
+        Completed => "completed",
+        Failed => "failed",
+        Cancelled => "cancelled",
+    }
+);
+
+impl TaskStatus {
+    /// `completed`, `failed` and `cancelled` end a logical task for good.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// One task lifecycle change of a Core-owned agent task. Identity, actor and
+/// mission come from Core's persisted task and run origin, never from a
+/// harness. `run_id` is Command's mission run id (`RunOrigin`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskActivity {
+    pub activity_id: String,
+    /// The run origin's organization; the gateway sends the activity only
+    /// when it matches its enrollment.
+    pub organization_id: String,
+    pub mission_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub role_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub attempt: u32,
+    pub change: TaskChange,
+    pub status: TaskStatus,
+    pub task_name: String,
+    pub summary: String,
+}
+
 impl NodeAlertState {
     pub fn validate(&self) -> Result<(), String> {
         for (field, value) in [
@@ -826,6 +880,11 @@ pub enum EventBody {
     /// retention and the ID is permanently tombstoned.
     ArtifactRemoved {
         artifact: ArtifactActivity,
+    },
+    /// A Core-owned agent task of a Command-owned run was created or changed
+    /// (docs/task-activity.md), committed with its projection.
+    TaskChanged {
+        task: TaskActivity,
     },
 }
 

@@ -103,7 +103,7 @@ Where the replay ends, the subscription gets one notification of its own, exactl
 
 ### Snapshot projection source ownership
 
-`snapshots.source_capture` returns durable node, harness, node-alert and business-projection records from the same SQLite read transaction as `capturedEventHead`. Node and alert state changes, harness inventory changes, and their event sequences are stored atomically; removals remain as tombstones. `snapshots.materialize` atomically stores immutable pages with the binding between that Core event head and the gateway's high-water sequence; `snapshots.binding_get` recovers the binding after a restart. The enrolled gateway now supplies node readiness and the complete harness inventory, but no concrete alert producer exists and business-projection producers remain unconnected. Checkpoint coverage is incomplete; consumers must not treat an unavailable source as an authoritative empty inventory.
+`snapshots.source_capture` returns durable node, harness, node-alert and business-projection records from the same SQLite read transaction as `capturedEventHead`. Node and alert state changes, harness inventory changes, and their event sequences are stored atomically; removals remain as tombstones. `snapshots.materialize` atomically stores immutable pages with the binding between that Core event head and the gateway's high-water sequence; `snapshots.binding_get` recovers the binding after a restart. The enrolled gateway now supplies node readiness and the complete harness inventory, but no concrete alert producer exists. Of the business projections, tasks have their producer (below); artifacts and Command lifecycle are not yet complete. Checkpoint coverage is incomplete; consumers must not treat an unavailable source as an authoritative empty inventory.
 
 The intended owners are the artifact lifecycle producer, the typed task lifecycle producer, and the authenticated node gateway for Command lifecycle. The gateway writes safe Command lifecycle states through the local Core API into SQLite, scoped to its enrolled organization and published with the event sequence. It records no request parameters, credentials, or arbitrary operation results. `run.start` stores the stable Command run ID as an operation idempotency key so a retry can recover the Core-deduplicated run; other operations fail closed after an interrupted effect. Confirmed-command results remain in the local pending file until their `command.completed` event is durably committed to the gateway outbox. Command rows remain explicitly `unavailable` in `source_capture` until the lifecycle inventory has a complete restart/reconciliation path. Command-owned runs project their typed pull request as a run-scoped artifact in the same SQLite transaction as the run event; clearing it writes a tombstone. This covers pull requests only, so the artifact family stays `unavailable` until generic artifact lifecycle events have an authoritative producer. A task requires a run whose persisted `RunOrigin` belongs to that organization; an artifact may be organization-owned without a run, but any supplied run link must belong to the same organization. Local-only runs cannot be stored or captured. Command rows may omit `runId`; Protocol #17 requires `commandId`, `organizationId`, `status`, and non-empty `currentState`, while `method` is optional. Command parameters and credentials must never enter projection state.
 
@@ -116,10 +116,19 @@ serve generic artifact bytes.
 
 Snapshot capability remains disabled while any required source is unavailable.
 
-The proposed task lifecycle contract is documented in
-[`task-activity.md`](task-activity.md). Task projection remains unavailable
-until each enabled producer has a complete durable inventory and recovery
-path; the current pipeline step records alone do not satisfy that gate.
+Tasks follow the [task activity contract](task-activity.md). Core is their
+only producer: each agent step (plan, implement, review, custom) of a
+Command-owned run is one task per loop iteration, written by the store in the
+same transaction as the step attempt that starts, retries, pauses or ends it
+(`core_tasks`), together with its projection and its `task_changed` event. A
+retry keeps the task and raises `attempt`. A loop back (a review asking for
+changes, a failed gate) records the next iteration explicitly, so each step it
+runs again is a new task. A run that fails or is cancelled ends its unfinished
+tasks with it. Tasks are kept with their runs, which Core does not delete, so
+no task is removed today. Task projection is `sourced`. It reports
+`unavailable` for an organization only while one of its Command-owned runs
+that was active when this producer was installed is still running, because
+that run's earlier agent work has no task identity.
 
 | `kind` | Payload | When |
 |---|---|---|
@@ -135,7 +144,7 @@ path; the current pipeline step records alone do not satisfy that gate.
 | `bus_message` | `message: BusMessage` | Traffic on the run's agent bus (see [Agent bus](#agent-bus)) |
 | `limits` | `limits: HarnessLimit[]` | The usage limits in force changed (no `runId`) |
 | `harness_status` | `harnesses: HarnessInfo[]` | The complete local harness inventory changed (no `runId`) |
-| `harness_status` | `harnesses: HarnessInfo[]` | The complete local harness inventory changed (no `runId`) |
+| `task_changed` | `task: TaskActivity` | A Core-owned agent task of a Command-owned run was created or changed (see [task-activity.md](task-activity.md)) |
 
 Session events are stored in the event log like the others, so `events.subscribe` with `since: 0` replays a run's sessions. Agent message chunks are coalesced (up to about 4 KB, or 750 ms); reasoning chunks are not recorded; tool output and diff texts are cut at 16 KB.
 
