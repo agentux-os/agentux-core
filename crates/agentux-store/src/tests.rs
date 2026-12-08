@@ -166,6 +166,40 @@ fn artifact_publication_is_bound_idempotent_and_tombstoned() {
             })
         })
         .unwrap();
+    // A session with no Core-assigned agent task cannot publish.
+    let unattributed = artifact::Publication {
+        organization_id: "org-a".into(),
+        run_id: record.run.id.clone(),
+        session_id: "session-a".into(),
+        producer_id: "agentux-report".into(),
+        producer_key: "report".into(),
+        publication_id: "publication-a".into(),
+        name: "Report".into(),
+        media_type: "text/markdown".into(),
+    };
+    let unattributed_content = artifact_store::ContentStore::open(dir.path().join("artifacts"))
+        .unwrap()
+        .put_verified(b"a")
+        .unwrap();
+    let refused = store
+        .write(|tx| tx.publish_artifact(&unattributed, &unattributed_content))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("Core-assigned agent task"),
+        "{refused}"
+    );
+    // The implement step's task runs in that session.
+    store
+        .write(|tx| {
+            let attempt = tx.start_attempt(&record.run.id, 0, StepKind::Implement)?;
+            tx.start_task(&attempt, "implementer")
+        })
+        .unwrap();
+    let task = store
+        .read(|tx| tx.tasks_of_run(&record.run.id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(task.session_id.as_deref(), Some("session-a"));
 
     let publication = artifact::Publication {
         organization_id: "org-a".into(),
@@ -185,7 +219,7 @@ fn artifact_publication_is_bound_idempotent_and_tombstoned() {
         .write(|tx| tx.publish_artifact(&publication, &content))
         .unwrap();
     assert!(first.created);
-    assert_eq!(first.agent_id, "session:session-a");
+    assert_eq!(first.agent_id, task.agent_id);
 
     let event_head = store.read(|tx| tx.last_event_seq()).unwrap();
     let retry = store
@@ -1258,6 +1292,7 @@ fn migration_11_preserves_version_10_rows_and_scopes_projection_ids_by_org() {
              DROP TABLE artifact_revisions;
              DROP TABLE artifact_sources;
              DROP TABLE artifacts;
+             DROP TABLE artifact_integrity;
              DROP TABLE core_task_producer;
              DROP TABLE core_task_iterations;
              DROP TABLE core_tasks;
@@ -2332,5 +2367,121 @@ fn a_starting_gateway_interrupts_only_the_commands_left_executing() {
                 })
             })
             .is_err()
+    );
+}
+
+#[test]
+fn startup_recovery_keeps_referenced_blobs_and_removes_what_a_crash_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = artifact_store::ContentStore::open(dir.path().join("artifacts")).unwrap();
+    let kept = content.put(b"published").unwrap();
+    let orphan = content.put(b"never committed").unwrap();
+    let blobs = dir.path().join("artifacts").join("blobs");
+    std::fs::write(blobs.join(".artifact-crashed"), b"half").unwrap();
+
+    let referenced = std::collections::HashSet::from([kept.sha256.clone()]);
+    let recovery = content.recover(&referenced).unwrap();
+    assert_eq!(
+        recovery,
+        artifact_store::Recovery {
+            staged_removed: 1,
+            orphans_removed: 1,
+        }
+    );
+    assert_eq!(content.read(&kept.sha256).unwrap(), b"published");
+    assert!(content.read(&orphan.sha256).is_err());
+    assert_eq!(
+        content.recover(&referenced).unwrap(),
+        artifact_store::Recovery::default(),
+        "recovering again changes nothing"
+    );
+
+    content.verify(&kept.sha256, kept.byte_length).unwrap();
+    assert!(content.verify(&kept.sha256, kept.byte_length + 1).is_err());
+    std::fs::write(blobs.join(&kept.sha256), b"tampered!").unwrap();
+    assert!(content.verify(&kept.sha256, kept.byte_length).is_err());
+    assert!(content.verify(&orphan.sha256, orphan.byte_length).is_err());
+}
+
+#[test]
+fn a_damaged_live_revision_is_reported_for_its_organization_only() {
+    let store = Store::open_in_memory().unwrap();
+    let project = store
+        .write(|tx| tx.register_project("app", "/src/app"))
+        .unwrap();
+    let mut record = sample_run(&project.id);
+    record.run.origin = Some(agentux_api::RunOrigin {
+        organization_id: "org-a".into(),
+        mission_id: "mission-a".into(),
+        command_run_id: "command-run-a".into(),
+        definition_version: None,
+    });
+    store.write(|tx| tx.insert_run(&record)).unwrap();
+    let revision = "a".repeat(64);
+    store
+        .write(|tx| {
+            tx.insert_session(&Session {
+                id: "session-a".into(),
+                run_id: record.run.id.clone(),
+                project_id: project.id.clone(),
+                role: "implementer".into(),
+                harness: "claude-code".into(),
+                model: None,
+                state: SessionState::Active,
+                cwd: "/src/app".into(),
+                usage: SessionUsage::default(),
+                started_at: 0,
+                updated_at: 0,
+                ended_at: None,
+                vendor_session_id: None,
+            })?;
+            tx.tx.execute(
+                "INSERT INTO artifacts (organization_id, artifact_id, run_id, producer_id, producer_key,
+                 session_id, agent_id, role_id, name, media_type, current_revision, byte_length,
+                 created_sequence, updated_sequence, removed_sequence)
+                 VALUES ('org-a', 'art-1', ?1, 'agentux-bus', 'report', 'session-a', 'agent-1',
+                 'implementer', 'Report', 'text/plain', ?2, 1, 1, 1, NULL)",
+                params![record.run.id, revision],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.read(|tx| tx.live_artifact_revisions()).unwrap(),
+        [(revision.clone(), 1)]
+    );
+
+    store
+        .write(|tx| tx.record_artifact_integrity(&[(revision.clone(), "missing".into())]))
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|tx| tx.damaged_artifact_revisions("org-a"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .read(|tx| tx.damaged_artifact_revisions("org-b"))
+            .unwrap(),
+        0
+    );
+    let capture = store
+        .read(|tx| tx.capture_checkpoint_sources("org-a", 0))
+        .unwrap();
+    assert!(
+        capture
+            .unavailable
+            .iter()
+            .any(|entry| entry.kind == snapshot::ProjectionKind::Artifact)
+    );
+
+    // The next check finds the bytes again.
+    store.write(|tx| tx.record_artifact_integrity(&[])).unwrap();
+    assert_eq!(
+        store
+            .read(|tx| tx.damaged_artifact_revisions("org-a"))
+            .unwrap(),
+        0
     );
 }

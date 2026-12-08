@@ -361,6 +361,15 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO core_task_producer (id, first_attempt_id)
         SELECT 1, COALESCE(MAX(id), 0) + 1 FROM step_attempts;
     ",
+    // The daemon's startup check of the artifact content store: live
+    // revisions whose bytes are missing or do not match their digest.
+    "
+    CREATE TABLE artifact_integrity (
+        revision      TEXT PRIMARY KEY,
+        problem       TEXT NOT NULL,
+        checked_at_ms INTEGER NOT NULL
+    );
+    ",
 ];
 
 /// The schema version this build writes.

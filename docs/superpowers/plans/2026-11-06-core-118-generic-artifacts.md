@@ -57,20 +57,23 @@ Protocol #20.
 
 ### 2. Add managed content storage
 
-- [ ] Stage, flush, hash, verify, and atomically promote content-addressed
+- [x] Stage, flush, hash, verify, and atomically promote content-addressed
   blobs; apply private filesystem permissions.
-- [ ] Store stable artifact identity, source key, revision, digest, media type,
+- [x] Store stable artifact identity, source key, revision, digest, media type,
   byte length, immutable revision URI, and current projection state.
 - [ ] Persist the enabled producer manifest and per-source reconciliation
   cursor; retain retired source/tombstone records through the recovery window.
-- [ ] Recover staged/orphan blobs and detect missing or corrupt live objects.
+- [x] Recover staged/orphan blobs and detect missing or corrupt live objects
+  (daemon startup; damaged revisions keep `artifact` unavailable).
 - [ ] Test size bounds, content mismatch, duplicate publication, and crash
   recovery.
 
 ### 3. Connect an explicit producer
 
-- [ ] Select a concrete agent-originated output producer; require an explicit
-  artifact declaration and verified session/role attribution.
+- [x] Select a concrete agent-originated output producer; require an explicit
+  artifact declaration and verified session/role attribution. The bus
+  `publish_artifact` tool is the producer; its `agentId` is the Core task's
+  agent.
 - [ ] Emit `artifact_available` only with the content verified by Core.
 - [ ] Keep gate/system outputs local until a protocol actor model represents
   their actual source.
