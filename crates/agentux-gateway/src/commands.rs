@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::policy::{Decision, Policy};
+use auxp::catalog::FailureCode;
 
 /// JSON-RPC error codes of the AUXP command channel.
 pub use auxp::codes::{DENIED, FAILED, HELD, INVALID_PARAMS, METHOD_NOT_FOUND as NOT_IMPLEMENTED};
@@ -38,8 +39,15 @@ fn value<T: Serialize>(v: T) -> Result<Value, Failure> {
     serde_json::to_value(v).map_err(failed)
 }
 
-/// Runs one command against agentuxd. No policy here: see [`handle`].
-pub async fn execute(client: &mut Client, method: &str, params: &Value) -> Result<Value, Failure> {
+/// Runs one command against agentuxd. No policy decision here: see
+/// [`handle`]. `local` is this node's own policy, which `catalog.apply`
+/// reports conflicts against and keeps the organization's layer by.
+pub async fn execute(
+    client: &mut Client,
+    local: &Policy,
+    method: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
     match method {
         "run.snapshot" => value(
             client
@@ -151,7 +159,136 @@ pub async fn execute(client: &mut Client, method: &str, params: &Value) -> Resul
             value(saved)
         }
         "run.start" => start_run(client, params).await,
+        "catalog.apply" => {
+            let path = local.organization_file().ok_or_else(|| {
+                catalog_failure(FailureCode::CatalogUnavailable, "HOME is not set")
+            })?;
+            apply_catalog(params, path, local)
+        }
         other => Err((NOT_IMPLEMENTED, format!("this node does not run `{other}`"))),
+    }
+}
+
+/// A refused `catalog.apply`: the message starts with the protocol's code,
+/// which [`catalog_error_data`] turns back into `error.data`.
+fn catalog_failure(code: FailureCode, message: &str) -> Failure {
+    let wire = serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let rpc = if code.retryable() {
+        FAILED
+    } else {
+        INVALID_PARAMS
+    };
+    (rpc, format!("{wire}: {message}"))
+}
+
+/// `error.data` of a refused `catalog.apply` (protocol ADR 0021): its code,
+/// the revision Command sent and whether to send it again.
+fn catalog_error_data(method: &str, params: &Value, message: &str) -> Option<Value> {
+    if method != "catalog.apply" {
+        return None;
+    }
+    let code = [
+        FailureCode::CatalogInvalid,
+        FailureCode::CatalogDigestMismatch,
+        FailureCode::CatalogStale,
+        FailureCode::CatalogUnavailable,
+    ]
+    .into_iter()
+    .find(|code| {
+        serde_json::to_value(code)
+            .ok()
+            .and_then(|v| {
+                v.as_str()
+                    .map(|wire| message.starts_with(&format!("{wire}: ")))
+            })
+            .unwrap_or(false)
+    })
+    .unwrap_or(FailureCode::CatalogUnavailable);
+    let revision = params.get("applyRevision").and_then(Value::as_u64)?;
+    Some(json!({ "code": code, "applyRevision": revision, "retryable": code.retryable() }))
+}
+
+/// A JSON-RPC error for `method`, with `error.data` when it has one.
+fn command_error(id: &Value, method: &str, params: &Value, code: i64, message: &str) -> Value {
+    let mut response = error(id, code, message);
+    if let Some(data) = catalog_error_data(method, params, message) {
+        response["error"]["data"] = data;
+    }
+    response
+}
+
+/// `catalog.apply` (protocol ADR 0021): checks the bundle against its digest,
+/// this organization and the revision in force, then makes it the
+/// organization's layer at `path` in one rename. `local` is this node's own
+/// policy, for the result's conflicts.
+pub fn apply_catalog(params: &Value, path: &Path, local: &Policy) -> Result<Value, Failure> {
+    let organization_id = param(params, "organizationId")?;
+    let stored = agentux_config::organization::read(path)
+        .map_err(|e| catalog_failure(FailureCode::CatalogUnavailable, &e))?;
+    let in_force = stored
+        .as_ref()
+        .filter(|s| s.organization_id == organization_id)
+        .map(|s| auxp::catalog::Applied {
+            organization_id: s.organization_id.clone(),
+            apply_revision: s.apply_revision,
+            catalog_version: s.catalog_version,
+            sha256: s.sha256.clone(),
+        });
+    let apply = auxp::catalog::validate_apply(params, organization_id, in_force.as_ref())
+        .map_err(|f| catalog_failure(f.code, &f.message))?;
+    let content = param(params, "content")?;
+    // What this node's own catalog checks, past the protocol's.
+    let organization = agentux_config::organization::Organization::parse(content)
+        .map_err(|e| catalog_failure(FailureCode::CatalogInvalid, &e))?;
+    if !apply.unchanged {
+        agentux_config::organization::write(
+            path,
+            &agentux_config::organization::Stored {
+                organization_id: organization_id.into(),
+                apply_revision: apply.applied.apply_revision,
+                catalog_version: apply.applied.catalog_version,
+                sha256: apply.applied.sha256.clone(),
+                content: content.into(),
+            },
+        )
+        .map_err(|e| {
+            catalog_failure(
+                FailureCode::CatalogUnavailable,
+                &format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+    }
+    value(auxp::catalog::ApplyResult {
+        organization_id: organization_id.into(),
+        apply_revision: apply.applied.apply_revision,
+        catalog_version: apply.applied.catalog_version,
+        sha256: apply.applied.sha256,
+        status: if apply.unchanged {
+            auxp::catalog::ApplyStatus::Unchanged
+        } else {
+            auxp::catalog::ApplyStatus::Applied
+        },
+        conflicts: local.conflicts(&organization.node_policy),
+    })
+}
+
+/// This node's policy with the organization's over it (the stricter holds).
+/// When the applied bundle cannot be read, nothing runs without someone at
+/// the node.
+fn effective_policy(policy: &Policy) -> Policy {
+    let organization = match policy.organization_file() {
+        Some(path) => agentux_config::organization::load(path),
+        None => Ok(Default::default()),
+    };
+    match organization {
+        Ok(organization) => policy.with_organization(&organization.node_policy),
+        Err(e) => {
+            eprintln!("agentux-gateway: the organization's policy is not readable: {e}");
+            policy.confirming_everything()
+        }
     }
 }
 
@@ -684,6 +821,9 @@ pub async fn handle(
             "provider credentials are not protocol payloads",
         ));
     }
+    let local = policy;
+    let organization_policy = effective_policy(policy);
+    let policy = &organization_policy;
     let operation_idempotency_key =
         operation_idempotency_key(method, &params, &node.organization_id);
     if let Some(answer) = answers.get(&command_id) {
@@ -838,7 +978,7 @@ pub async fn handle(
         .await
         {
             Err((code, message)) => none(error(&id, code, &message)),
-            Ok(()) => match execute(client, method, &params).await {
+            Ok(()) => match execute(client, local, method, &params).await {
                 Ok(result) => {
                     let run_id = command_owned_run_id(&result, &node.organization_id);
                     match record_lifecycle(
@@ -867,7 +1007,7 @@ pub async fn handle(
                         None,
                     )
                     .await;
-                    none(error(&id, code, &message))
+                    none(command_error(&id, method, &params, code, &message))
                 }
             },
         },
@@ -880,6 +1020,7 @@ pub async fn handle(
 /// `command.completed` event.
 pub async fn run_decided(
     client: &mut Client,
+    local: &Policy,
     pending: &Pending,
 ) -> Result<Vec<(String, String, Value)>, String> {
     for held in pending.take_decided() {
@@ -933,7 +1074,7 @@ pub async fn run_decided(
                 .await
                 {
                     Ok(()) => {
-                        let outcome = execute(client, &held.method, &held.params).await;
+                        let outcome = execute(client, local, &held.method, &held.params).await;
                         terminal_status = Some(outcome_status(&outcome));
                         outcome
                     }
@@ -985,7 +1126,12 @@ pub async fn run_decided(
         });
         match outcome {
             Ok(result) => payload["result"] = result,
-            Err((code, message)) => payload["error"] = json!({ "code": code, "message": message }),
+            Err((code, message)) => {
+                payload["error"] = json!({ "code": code, "message": message });
+                if let Some(data) = catalog_error_data(&held.method, &held.params, &message) {
+                    payload["error"]["data"] = data;
+                }
+            }
         }
         if let Err((code, message)) = lifecycle {
             payload["ok"] = false.into();
@@ -1008,6 +1154,97 @@ pub fn policy_path() -> &'static Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_params(bundle: &Value, revision: u64) -> Value {
+        let content = bundle.to_string();
+        json!({
+            "organizationId": "acme", "commandId": "c-cat", "applyRevision": revision,
+            "catalogVersion": bundle["catalogVersion"],
+            "sha256": auxp::catalog::digest(&content), "content": content,
+        })
+    }
+
+    fn catalog_code(failure: &Failure, params: &Value) -> String {
+        catalog_error_data("catalog.apply", params, &failure.1).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn catalog_apply_is_checked_written_once_and_never_runs_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("organization-catalog.json");
+        let local = Policy::parse("commands:\n  limits.clear: deny\n").unwrap();
+        let bundle = json!({
+            "schemaVersion": "v1", "organizationId": "acme", "catalogVersion": 2,
+            "tools": {"mcp": [{"name": "github", "command": "github-mcp-server",
+                "env": {"TOKEN": {"secret": "GITHUB_TOKEN"}}}]},
+            "nodePolicy": {"commands": {"limits.clear": "allow", "run.start": "deny"}},
+        });
+
+        let first = apply_catalog(&catalog_params(&bundle, 5), &path, &local).unwrap();
+        assert_eq!(first["status"], "applied");
+        assert_eq!(first["applyRevision"], 5);
+        assert_eq!(
+            first["conflicts"],
+            json!([{"section": "nodePolicy", "key": "limits.clear",
+                "organization": "allow", "local": "deny", "effective": "deny"}])
+        );
+        let stored = agentux_config::organization::read(&path).unwrap().unwrap();
+        assert_eq!(stored.apply_revision, 5);
+        assert_eq!(stored.content, bundle.to_string());
+
+        let again = apply_catalog(&catalog_params(&bundle, 5), &path, &local).unwrap();
+        assert_eq!(again["status"], "unchanged");
+
+        let older = catalog_params(&bundle, 4);
+        let failure = apply_catalog(&older, &path, &local).unwrap_err();
+        assert_eq!(catalog_code(&failure, &older), "catalog_stale");
+        assert_eq!(
+            catalog_error_data("catalog.apply", &older, &failure.1).unwrap(),
+            json!({"code": "catalog_stale", "applyRevision": 4, "retryable": false})
+        );
+
+        let mut tampered = catalog_params(&bundle, 6);
+        tampered["sha256"] = json!("0".repeat(64));
+        let failure = apply_catalog(&tampered, &path, &local).unwrap_err();
+        assert_eq!(catalog_code(&failure, &tampered), "catalog_digest_mismatch");
+
+        // The protocol allows 64-character names; this node's catalog, 63.
+        let mut long = bundle.clone();
+        long["tools"]["mcp"][0]["name"] = json!("a".repeat(64));
+        let params = catalog_params(&long, 6);
+        let failure = apply_catalog(&params, &path, &local).unwrap_err();
+        assert_eq!(catalog_code(&failure, &params), "catalog_invalid");
+        assert_eq!(
+            agentux_config::organization::read(&path)
+                .unwrap()
+                .unwrap()
+                .apply_revision,
+            5,
+            "a refused bundle leaves the previous one in force"
+        );
+
+        let mut rollback = bundle.clone();
+        rollback["catalogVersion"] = json!(1);
+        let back = apply_catalog(&catalog_params(&rollback, 7), &path, &local).unwrap();
+        assert_eq!(
+            (back["status"].clone(), back["catalogVersion"].clone()),
+            (json!("applied"), json!(1))
+        );
+
+        let unwritable = dir.path().join("file");
+        std::fs::write(&unwritable, "x").unwrap();
+        let params = catalog_params(&bundle, 1);
+        let failure = apply_catalog(&params, &unwritable.join("catalog.json"), &local).unwrap_err();
+        let data = catalog_error_data("catalog.apply", &params, &failure.1).unwrap();
+        assert_eq!(
+            (data["code"].clone(), data["retryable"].clone()),
+            (json!("catalog_unavailable"), json!(true))
+        );
+        assert!(catalog_error_data("run.start", &params, &failure.1).is_none());
+    }
 
     #[test]
     fn a_run_start_from_command_carries_its_mission_run() {

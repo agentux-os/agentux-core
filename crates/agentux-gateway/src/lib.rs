@@ -64,6 +64,7 @@ pub const CAPABILITIES: &[&str] = &[
     "node.event_replay.v1",
     "node.snapshot_checkpoint.v1",
     "artifact.lifecycle.v1",
+    "organization.catalog.v1",
 ];
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const HARNESSES_EVERY: Duration = Duration::from_secs(300);
@@ -216,6 +217,27 @@ pub fn config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("agentux").join("node.json"))
+}
+
+/// What `catalog.apply` made this organization's layer, as `node.hello`
+/// reports it (protocol ADR 0021); none when no bundle of `organization_id`
+/// is applied.
+fn applied_catalog(organization_id: &str) -> Option<Value> {
+    applied_catalog_at(&agentux_config::organization::file()?, organization_id)
+}
+
+fn applied_catalog_at(path: &Path, organization_id: &str) -> Option<Value> {
+    let stored = agentux_config::organization::read(path)
+        .inspect_err(|e| eprintln!("agentux-gateway: {e}"))
+        .ok()??;
+    (stored.organization_id == organization_id).then(|| {
+        json!({
+            "organizationId": stored.organization_id,
+            "applyRevision": stored.apply_revision,
+            "catalogVersion": stored.catalog_version,
+            "sha256": stored.sha256,
+        })
+    })
 }
 
 /// `$XDG_STATE_HOME/agentux/gateway.json`, else `~/.local/state/...`.
@@ -556,15 +578,16 @@ impl Messages {
     }
 
     pub fn hello(&mut self, agentux_version: &str) -> Value {
-        self.request(
-            "node.hello",
-            json!({
-                "capabilities": CAPABILITIES,
-                "agentuxVersion": agentux_version,
-                "supportedProtocolVersions": [PROTOCOL_VERSION],
-                "lastSequence": self.state.last_sequence,
-            }),
-        )
+        let mut params = json!({
+            "capabilities": CAPABILITIES,
+            "agentuxVersion": agentux_version,
+            "supportedProtocolVersions": [PROTOCOL_VERSION],
+            "lastSequence": self.state.last_sequence,
+        });
+        if let Some(applied) = applied_catalog(&self.config.organization_id) {
+            params["appliedCatalog"] = applied;
+        }
+        self.request("node.hello", params)
     }
 
     /// A `node.heartbeat` carrying the node's operational state (AUXP allows
@@ -1813,6 +1836,36 @@ mod tests {
         assert_eq!(message["method"], "harness.status");
         assert_eq!(message["params"]["sequence"], 1);
         assert_eq!(message["params"]["harnesses"][0]["id"], "codex");
+    }
+
+    #[test]
+    fn hello_reports_the_applied_catalog_of_this_organization_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("organization-catalog.json");
+        assert_eq!(applied_catalog_at(&path, "org-demo"), None);
+        agentux_config::organization::write(
+            &path,
+            &agentux_config::organization::Stored {
+                organization_id: "org-demo".into(),
+                apply_revision: 7,
+                catalog_version: 4,
+                sha256: "a".repeat(64),
+                content: "{}".into(),
+            },
+        )
+        .unwrap();
+        let applied = applied_catalog_at(&path, "org-demo").unwrap();
+        assert_eq!(
+            applied,
+            json!({"organizationId": "org-demo", "applyRevision": 7, "catalogVersion": 4,
+                "sha256": "a".repeat(64)})
+        );
+        assert_eq!(applied_catalog_at(&path, "another-org"), None);
+        let mut messages = Messages::new(config(), None).unwrap();
+        let mut hello = messages.hello("0.0.0");
+        hello["params"]["appliedCatalog"] = applied;
+        auxp::validate(&hello).unwrap();
+        assert!(CAPABILITIES.contains(&"organization.catalog.v1"));
     }
 
     #[test]

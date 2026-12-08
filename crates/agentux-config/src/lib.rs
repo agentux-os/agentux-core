@@ -25,6 +25,7 @@ use serde::Deserialize;
 
 mod detect;
 mod isolation;
+pub mod organization;
 mod permissions;
 mod tools;
 mod validate;

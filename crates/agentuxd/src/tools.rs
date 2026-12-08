@@ -1,5 +1,6 @@
 //! The tool catalog's MCP servers for a session (agentux-core#68): the
-//! machine's, the user's and the project's catalogs merged
+//! machine's, the organization's (applied by AgentUX Command), the user's
+//! and the project's catalogs merged
 //! ([`agentux_config::ToolCatalog`]), the entries for the session's harness,
 //! with their secrets looked up. Every harness gets them the same way, in
 //! ACP's `session/new`, next to the `agentux` bus.
@@ -9,9 +10,18 @@ use std::path::{Path, PathBuf};
 use agentux_config::{EnvValue, ToolCatalog, ToolSource};
 use agentux_harness::McpServer;
 
-/// The machine's and the user's catalogs with the project's over them.
-/// Notes say which files could not be used (their entries are left out).
+/// The machine's, the organization's and the user's catalogs with the
+/// project's over them. Notes say which files could not be used (their
+/// entries are left out).
 pub fn catalog(project: ToolCatalog) -> (ToolCatalog, Vec<String>) {
+    let organization = agentux_config::organization::load_default();
+    catalog_with(project, organization)
+}
+
+fn catalog_with(
+    project: ToolCatalog,
+    organization: Result<agentux_config::organization::Organization, String>,
+) -> (ToolCatalog, Vec<String>) {
     let mut notes = Vec::new();
     let mut layer = |path: Option<PathBuf>, source| match path {
         Some(path) => ToolCatalog::from_file(&path, source).unwrap_or_else(|e| {
@@ -28,8 +38,17 @@ pub fn catalog(project: ToolCatalog) -> (ToolCatalog, Vec<String>) {
         ToolSource::Machine,
     );
     let user = layer(agentux_config::tools_user_file(), ToolSource::User);
-    // Locked machine entries stay; what tried to replace one is a note.
-    let (merged, refused) = machine.merge_layer(user);
+    let organization = organization.map(|o| o.tools).unwrap_or_else(|e| {
+        notes.push(format!(
+            "tools: the organization's catalog is not used: {e}"
+        ));
+        ToolCatalog::default()
+    });
+    // Locked machine and organization entries stay; what tried to replace
+    // one is a note.
+    let (merged, refused) = machine.merge_layer(organization);
+    notes.extend(refused);
+    let (merged, refused) = merged.merge_layer(user);
     notes.extend(refused);
     let (merged, refused) = merged.merge_layer(project);
     notes.extend(refused);
@@ -434,6 +453,38 @@ pub fn secret(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_organization_layer_sits_under_the_user_and_project_and_can_lock() {
+        let organization = agentux_config::organization::Organization::parse(
+            r#"{"tools":{"mcp":[
+                {"name":"org-locked-test","command":"org-server","locked":true},
+                {"name":"org-open-test","command":"org-server"}]}}"#,
+        )
+        .unwrap();
+        let project = ToolCatalog::from_yaml(
+            "mcp:\n  - name: org-locked-test\n    command: mine\n  - name: org-open-test\n    command: mine\n",
+            ToolSource::Project,
+        )
+        .unwrap();
+        let (merged, notes) = catalog_with(project, Ok(organization));
+        assert_eq!(merged.mcp["org-locked-test"].command, "org-server");
+        assert_eq!(
+            merged.mcp["org-locked-test"].source,
+            ToolSource::Organization
+        );
+        assert_eq!(merged.mcp["org-open-test"].command, "mine");
+        assert!(notes.iter().any(|n| n.contains(
+            "`org-locked-test` from the project catalog left out: locked by the organization catalog"
+        )));
+
+        let (_, notes) = catalog_with(ToolCatalog::default(), Err("broken".into()));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "tools: the organization's catalog is not used: broken")
+        );
+    }
 
     fn catalog() -> ToolCatalog {
         ToolCatalog::from_yaml(

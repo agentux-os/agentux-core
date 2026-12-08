@@ -11,9 +11,13 @@
 //! Methods the file does not name keep [`Policy::default`]'s decision;
 //! methods this gateway does not know are denied. The file's `agents`
 //! section is `agentuxd`'s ([`agentux_config::NodeAgents`]).
+//!
+//! An organization's bundle (protocol ADR 0021) may name decisions too; the
+//! stricter of the two holds ([`Policy::with_organization`]). Whether this
+//! node takes bundles at all (`catalog.apply`) is this file's alone.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use serde::Deserialize;
@@ -26,7 +30,7 @@ pub const SYSTEM_POLICY: &str = agentux_config::NODE_POLICY;
 pub use auxp::policy::{DEFAULTS, Decision};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy(BTreeMap<String, Decision>);
+pub struct Policy(BTreeMap<String, Decision>, Option<PathBuf>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +44,10 @@ struct File {
 
 impl Default for Policy {
     fn default() -> Self {
-        Self(DEFAULTS.iter().map(|(m, d)| (m.to_string(), *d)).collect())
+        Self(
+            DEFAULTS.iter().map(|(m, d)| (m.to_string(), *d)).collect(),
+            agentux_config::organization::file(),
+        )
     }
 }
 
@@ -77,10 +84,102 @@ impl Policy {
         self.0.get(method).copied().unwrap_or(Decision::Deny)
     }
 
+    /// Where `catalog.apply` keeps the organization's layer
+    /// ([`agentux_config::organization::file`] unless set).
+    pub fn organization_file(&self) -> Option<&Path> {
+        self.1.as_deref()
+    }
+
+    /// This policy with the organization's layer kept at `path`.
+    pub fn with_organization_file(mut self, path: PathBuf) -> Policy {
+        self.1 = Some(path);
+        self
+    }
+
+    /// The organization's node policy over this one: per method, the
+    /// stricter decision. It never decides `catalog.apply`.
+    pub fn with_organization(&self, organization: &BTreeMap<String, String>) -> Policy {
+        let mut policy = self.clone();
+        for (method, theirs) in organization_decisions(organization) {
+            if let Some(mine) = policy.0.get_mut(method) {
+                *mine = stricter(*mine, theirs);
+            }
+        }
+        policy
+    }
+
+    /// This policy when the organization's cannot be read: nothing runs
+    /// without someone at the node.
+    pub fn confirming_everything(&self) -> Policy {
+        let mut policy = self.clone();
+        for decision in policy.0.values_mut() {
+            *decision = stricter(*decision, Decision::Confirm);
+        }
+        policy
+    }
+
+    /// The methods where this node's own decision overrides the
+    /// organization's, for `catalog.apply`'s result.
+    pub fn conflicts(
+        &self,
+        organization: &BTreeMap<String, String>,
+    ) -> Vec<auxp::catalog::Conflict> {
+        organization_decisions(organization)
+            .filter_map(|(method, theirs)| {
+                let mine = self.0.get(method).copied()?;
+                (strictness(mine) > strictness(theirs)).then(|| auxp::catalog::Conflict {
+                    section: "nodePolicy".into(),
+                    key: method.to_string(),
+                    organization: name(theirs).into(),
+                    local: name(mine).into(),
+                    effective: name(mine).into(),
+                })
+            })
+            .collect()
+    }
+
     /// Every method and its decision, for `aux node status`.
     pub fn entries(&self) -> impl Iterator<Item = (&str, Decision)> {
         self.0.iter().map(|(m, d)| (m.as_str(), *d))
     }
+}
+
+fn strictness(decision: Decision) -> u8 {
+    match decision {
+        Decision::Allow => 0,
+        Decision::Confirm => 1,
+        Decision::Deny => 2,
+    }
+}
+
+fn stricter(a: Decision, b: Decision) -> Decision {
+    if strictness(b) > strictness(a) { b } else { a }
+}
+
+fn name(decision: Decision) -> &'static str {
+    match decision {
+        Decision::Allow => "allow",
+        Decision::Confirm => "confirm",
+        Decision::Deny => "deny",
+    }
+}
+
+/// The organization's decisions this gateway reads; a word it does not know
+/// counts as `confirm`, and `catalog.apply` is never the organization's.
+fn organization_decisions(
+    organization: &BTreeMap<String, String>,
+) -> impl Iterator<Item = (&str, Decision)> {
+    organization
+        .iter()
+        .filter(|(method, _)| method.as_str() != "catalog.apply")
+        .map(|(method, decision)| {
+            let decision = match decision.as_str() {
+                "allow" => Decision::Allow,
+                "deny" => Decision::Deny,
+                _ => Decision::Confirm,
+            };
+            (method.as_str(), decision)
+        })
 }
 
 #[cfg(test)]
@@ -113,5 +212,43 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown command `shell.exec`")
         );
+    }
+
+    #[test]
+    fn the_stricter_of_the_node_and_the_organization_holds() {
+        let local =
+            Policy::parse("commands:\n  limits.clear: deny\n  harness.test: allow\n").unwrap();
+        let organization: BTreeMap<String, String> = [
+            ("run.start", "deny"),
+            ("limits.clear", "allow"),
+            ("harness.test", "confirm"),
+            ("catalog.apply", "allow"),
+        ]
+        .into_iter()
+        .map(|(m, d)| (m.to_string(), d.to_string()))
+        .collect();
+        let effective = local.with_organization(&organization);
+        assert_eq!(effective.decide("run.start"), Decision::Deny);
+        assert_eq!(effective.decide("limits.clear"), Decision::Deny);
+        assert_eq!(effective.decide("harness.test"), Decision::Confirm);
+        assert_eq!(
+            effective.decide("catalog.apply"),
+            Decision::Confirm,
+            "only this node decides whether it takes bundles"
+        );
+        let conflicts = local.conflicts(&organization);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key, "limits.clear");
+        assert_eq!(
+            (
+                conflicts[0].organization.as_str(),
+                conflicts[0].local.as_str(),
+                conflicts[0].effective.as_str()
+            ),
+            ("allow", "deny", "deny")
+        );
+        let unreadable = local.confirming_everything();
+        assert_eq!(unreadable.decide("harness.list"), Decision::Confirm);
+        assert_eq!(unreadable.decide("limits.clear"), Decision::Deny);
     }
 }

@@ -210,11 +210,12 @@ Harnesses that aren't installed or signed in are skipped. It prints a PASS/FAIL/
 
 Declare an MCP server once and every harness's sessions get it: Claude Code, Codex, OpenCode and Antigravity alike. agentuxd hands the servers to each session in ACP's `session/new`, next to the `agentux` bus, so there's no per-CLI configuration file to keep in sync. A run that falls back to another harness keeps its tools.
 
-The catalog has three layers, merged by name. A later layer replaces an entry of the same name:
+The catalog has four layers, merged by name. A later layer replaces an entry of the same name:
 
 1. `/etc/agentux/tools.yaml`: the machine's (provisioning).
-2. `~/.config/agentux/tools.yaml`: the user's.
-3. The `tools` section of the project's `agentux.yaml`.
+2. The organization's, applied by AgentUX Command with `catalog.apply` (see [docs/gateway.md](docs/gateway.md#organization-catalogs)). Its skills come only from pinned Git sources.
+3. `~/.config/agentux/tools.yaml`: the user's.
+4. The `tools` section of the project's `agentux.yaml`.
 
 ```yaml
 mcp:                      # in agentux.yaml, under `tools:`
@@ -263,7 +264,7 @@ The catalog validates them as the ADR says:
 
 Delivering skills to sessions comes next; for now `aux tools` lists them.
 
-**Locked entries.** In the machine catalog (`/etc/agentux/tools.yaml`), any entry (MCP server, instruction or skill) can carry `locked: true`. A user's or project's entry of the same name is then left out, and the run's log says so. `locked` anywhere else is a validation error, and `aux tools add` refuses a locked name.
+**Locked entries.** In the machine catalog (`/etc/agentux/tools.yaml`) and the organization's, any entry (MCP server, instruction or skill) can carry `locked: true`. An entry of the same name in a later layer is then left out, and the run's log says so. A locked machine entry also holds over the organization's. `locked` anywhere else is a validation error, and `aux tools add` refuses a locked name.
 
 ## Crates
 
