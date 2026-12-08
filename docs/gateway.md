@@ -87,4 +87,10 @@ aux node reject <commandId>
 
 The gateway durably records safe lifecycle states (`received`, confirmation or denial, `executing`, and the outcome) in Core SQLite, scoped to the enrolled organization. Projection rows contain no command parameters, credentials, or arbitrary results. `run.start` records its stable Command run ID as an operation idempotency key; after an uncertain outcome, a retry with that same key can recover the existing Core run, while a changed key is rejected. Other advanced commands are not automatically executed again after restart and require local reconciliation. The local pending-confirmation file still contains the parameters needed to execute a command after an operator accepts it; completed results remain there until Core durably commits `command.completed` to its event outbox.
 
-This producer does not make `command` a sourced snapshot family yet. Snapshot capture continues to list it as unavailable until restart recovery can prove the authoritative inventory and preserve completion delivery across a crash.
+When a gateway process starts, before it opens the command connection, it calls `commands.interrupt_unfinished` for its organization. Every command a previous process left `executing` becomes `interrupted`, because nothing runs it any more and whether its effect happened is unknown. A `run.start` may still be recovered with its operation key; any other interrupted command needs local reconciliation and is never replayed. The other states are already accurate after a crash:
+
+- `received`: not decided yet. Command's resend of the same `commandId` takes it through policy again.
+- `awaiting_confirmation` and `confirmed`: held in the pending file and run once decided.
+- Terminal states stay as they are.
+
+So the gateway is the complete producer of its organization's Command lifecycle inventory, and snapshot capture sources the `command` family from it. Rows are kept and never removed.

@@ -1142,19 +1142,24 @@ fn business_projections_round_trip_update_tombstone_and_isolate_organizations() 
         assert!(tombstone.removed_at_sequence.unwrap() > 0);
     }
     let unavailable = snapshot::unavailable_projections();
+    assert!(
+        unavailable
+            .iter()
+            .any(|entry| entry.kind == snapshot::ProjectionKind::Artifact)
+    );
+    assert_eq!(
+        snapshot::ProjectionKind::Artifact.source_kind(),
+        snapshot::SourceKind::Unavailable
+    );
+    // Core-owned agent work is the only task producer, and the enrolled
+    // gateway the only Command lifecycle producer: both are connected.
     for kind in [
-        snapshot::ProjectionKind::Artifact,
+        snapshot::ProjectionKind::Task,
         snapshot::ProjectionKind::Command,
     ] {
-        assert!(unavailable.iter().any(|entry| entry.kind == kind));
-        assert_eq!(kind.source_kind(), snapshot::SourceKind::Unavailable);
+        assert!(!unavailable.iter().any(|entry| entry.kind == kind));
+        assert_eq!(kind.source_kind(), snapshot::SourceKind::Sourced);
     }
-    // Core-owned agent work is the only task producer, and it is connected.
-    assert!(
-        !unavailable
-            .iter()
-            .any(|entry| entry.kind == snapshot::ProjectionKind::Task)
-    );
 }
 
 #[test]
@@ -1766,7 +1771,7 @@ fn snapshot_source_marks_unsupported_projections_unavailable() {
         [
             SourceKind::Sourced,
             SourceKind::Unavailable,
-            SourceKind::Unavailable,
+            SourceKind::Sourced,
             SourceKind::Derived,
             SourceKind::Sourced,
             SourceKind::Sourced,
@@ -2168,4 +2173,164 @@ fn tasks_stay_unavailable_while_a_run_from_before_the_producer_is_active() {
     record.run.status = RunStatus::Done;
     store.write(|tx| tx.save_run(&mut record)).unwrap();
     assert!(!task_unavailable("org-a"), "complete once that run ended");
+}
+
+#[test]
+fn a_starting_gateway_interrupts_only_the_commands_left_executing() {
+    use agentux_api::rpc::CommandLifecycleStatus as Status;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let store = Store::open(&path).unwrap();
+    let project = store
+        .write(|tx| tx.register_project("app", "/src/app"))
+        .unwrap();
+    let mut record = sample_run(&project.id);
+    record.run.origin = Some(agentux_api::RunOrigin {
+        organization_id: "org-a".into(),
+        mission_id: "mission-a".into(),
+        command_run_id: "mission-run-a".into(),
+        definition_version: None,
+    });
+    store.write(|tx| tx.insert_run(&record)).unwrap();
+    let step = |store: &Store,
+                org: &str,
+                id: &str,
+                method: &str,
+                key: Option<&str>,
+                statuses: &[Status]| {
+        for status in statuses {
+            store
+                .write(|tx| {
+                    tx.update_command_projection(&agentux_api::rpc::CommandProjectionUpdate {
+                        organization_id: org.into(),
+                        command_id: id.into(),
+                        method: method.into(),
+                        status: *status,
+                        run_id: None,
+                        operation_idempotency_key: key.map(str::to_string),
+                    })
+                })
+                .unwrap();
+        }
+    };
+    // What a gateway process leaves behind when it stops.
+    step(
+        &store,
+        "org-a",
+        "received",
+        "bus.post",
+        None,
+        &[Status::Received],
+    );
+    step(
+        &store,
+        "org-a",
+        "held",
+        "run.cancel",
+        None,
+        &[Status::Received, Status::AwaitingConfirmation],
+    );
+    step(
+        &store,
+        "org-a",
+        "posting",
+        "bus.post",
+        None,
+        &[Status::Received, Status::Executing],
+    );
+    step(
+        &store,
+        "org-a",
+        "starting",
+        "run.start",
+        Some("mission-run-a"),
+        &[Status::Received, Status::Executing],
+    );
+    step(
+        &store,
+        "org-a",
+        "done",
+        "bus.post",
+        None,
+        &[Status::Received, Status::Executing, Status::Completed],
+    );
+    step(
+        &store,
+        "org-b",
+        "theirs",
+        "bus.post",
+        None,
+        &[Status::Received, Status::Executing],
+    );
+    drop(store);
+
+    // The next process, on the same database.
+    let store = Store::open(&path).unwrap();
+    let interrupted = store
+        .write(|tx| tx.interrupt_unfinished_commands("org-a"))
+        .unwrap();
+    assert_eq!(interrupted, ["posting", "starting"]);
+    assert!(
+        store
+            .write(|tx| tx.interrupt_unfinished_commands("org-a"))
+            .unwrap()
+            .is_empty(),
+        "taking over twice changes nothing"
+    );
+
+    let status_of = |org: &str| {
+        store
+            .read(|tx| tx.capture_checkpoint_sources(org, 0))
+            .unwrap()
+            .business_projections
+            .into_iter()
+            .filter(|p| p.projection_type == SnapshotProjectionType::Command)
+            .map(|p| {
+                (
+                    p.id,
+                    p.state.unwrap()["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        status_of("org-a"),
+        [
+            ("done".to_string(), "completed".to_string()),
+            ("held".to_string(), "awaiting_confirmation".to_string()),
+            ("posting".to_string(), "interrupted".to_string()),
+            ("received".to_string(), "received".to_string()),
+            ("starting".to_string(), "interrupted".to_string()),
+        ]
+    );
+    assert_eq!(
+        status_of("org-b"),
+        [("theirs".to_string(), "executing".to_string())],
+        "another organization's commands are not this gateway's"
+    );
+
+    // An interrupted run.start may be recovered with its operation key; any
+    // other interrupted command needs local reconciliation, not a replay.
+    step(
+        &store,
+        "org-a",
+        "starting",
+        "run.start",
+        Some("mission-run-a"),
+        &[Status::Executing],
+    );
+    assert!(
+        store
+            .write(|tx| {
+                tx.update_command_projection(&agentux_api::rpc::CommandProjectionUpdate {
+                    organization_id: "org-a".into(),
+                    command_id: "posting".into(),
+                    method: "bus.post".into(),
+                    status: Status::Executing,
+                    run_id: None,
+                    operation_idempotency_key: None,
+                })
+            })
+            .is_err()
+    );
 }

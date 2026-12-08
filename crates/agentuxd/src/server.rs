@@ -290,6 +290,15 @@ async fn handle(engine: &Engine, method: &str, params: Value) -> Result<Value, r
                     .map_err(Error::from),
             )
         }
+        method::COMMANDS_INTERRUPT_UNFINISHED => {
+            let params: rpc::InterruptUnfinishedCommands = parse(params)?;
+            to_value(
+                engine
+                    .store()
+                    .write(|tx| tx.interrupt_unfinished_commands(&params.organization_id))
+                    .map_err(Error::from),
+            )
+        }
         method::NODE_STATE_REPLACE => {
             let params: rpc::NodeStateReplace = parse(params)?;
             to_value(

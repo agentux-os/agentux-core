@@ -28,6 +28,9 @@ pub mod method {
     pub const HARNESS_INVENTORY_REPLACE: &str = "harnesses.inventory_replace";
     /// Record safe, organization-scoped lifecycle state for a Command request.
     pub const COMMAND_PROJECTION_UPDATE: &str = "commands.projection_update";
+    /// A gateway process starting: commands a previous one left executing
+    /// become interrupted ([`super::InterruptUnfinishedCommands`]).
+    pub const COMMANDS_INTERRUPT_UNFINISHED: &str = "commands.interrupt_unfinished";
     /// Persist the local node's complete operational state.
     pub const NODE_STATE_REPLACE: &str = "nodes.state_replace";
     /// Persist a complete alert inventory observed by the trusted local producer.
@@ -363,6 +366,13 @@ pub struct CommandProjectionUpdate {
     /// Other handlers must not claim operation-level replay safety.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_idempotency_key: Option<String>,
+}
+
+/// The organization whose unfinished commands a starting gateway takes over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterruptUnfinishedCommands {
+    pub organization_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

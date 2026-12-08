@@ -114,6 +114,21 @@ impl Client {
             .await
     }
 
+    /// Marks the commands a previous gateway process left executing as
+    /// interrupted; returns their ids.
+    pub async fn interrupt_unfinished_commands(
+        &mut self,
+        organization_id: &str,
+    ) -> Result<Vec<String>, ClientError> {
+        self.call(
+            rpc::method::COMMANDS_INTERRUPT_UNFINISHED,
+            &rpc::InterruptUnfinishedCommands {
+                organization_id: organization_id.into(),
+            },
+        )
+        .await
+    }
+
     /// Replaces the local node's durable operational state.
     pub async fn replace_node_state(
         &mut self,
