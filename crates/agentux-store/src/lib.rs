@@ -1890,6 +1890,48 @@ impl Tx<'_> {
         self.upsert_business_projection(&projection).map(Some)
     }
 
+    /// A gateway process is starting: commands a previous one left
+    /// `executing` cannot finish any more, and whether their effect happened
+    /// is unknown, so each becomes `interrupted` (local reconciliation; a
+    /// `run.start` with its operation key may still be recovered). Commands
+    /// in any other state keep it: `received` was not decided yet, held ones
+    /// stay held. Returns the interrupted command ids.
+    pub fn interrupt_unfinished_commands(&mut self, organization_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String, Option<String>, String)> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT projection_id, run_id, current_state FROM snapshot_business_projections
+                 WHERE projection_type = 'command' AND organization_id = ?1
+                   AND current_state IS NOT NULL
+                   AND json_extract(current_state, '$.status') = 'executing'
+                 ORDER BY projection_id",
+            )?;
+            let rows = stmt.query_map([organization_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut interrupted = Vec::with_capacity(rows.len());
+        for (command_id, run_id, state) in rows {
+            let state: serde_json::Value = from_json(&state)?;
+            let text = |key: &str| {
+                state
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            self.update_command_projection(&agentux_api::rpc::CommandProjectionUpdate {
+                organization_id: organization_id.into(),
+                command_id: command_id.clone(),
+                method: text("method").unwrap_or_default(),
+                status: agentux_api::rpc::CommandLifecycleStatus::Interrupted,
+                run_id,
+                operation_idempotency_key: text("operationIdempotencyKey"),
+            })?;
+            interrupted.push(command_id);
+        }
+        Ok(interrupted)
+    }
+
     /// Marks a projection removed without losing its organization, identity,
     /// run association, or sequence attribution. Wrong-owner and repeated
     /// removals are no-ops and cannot disclose another organization's row.

@@ -147,3 +147,104 @@ async fn commands_are_answered_in_order_and_a_close_is_explained() {
         .unwrap();
     assert_eq!(answer(&mut ws).await, answers[0]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_gateway_interrupts_what_the_last_one_left_executing_before_taking_commands() {
+    use agentux_api::rpc::{CommandLifecycleStatus as Status, CommandProjectionUpdate};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("agentuxd.db");
+    {
+        // An earlier gateway process stopped while these ran.
+        let store = Store::open(&db).unwrap();
+        for (org, id) in [("org", "left-running"), ("other-org", "not-ours")] {
+            for status in [Status::Received, Status::Executing] {
+                store
+                    .write(|tx| {
+                        tx.update_command_projection(&CommandProjectionUpdate {
+                            organization_id: org.into(),
+                            command_id: id.into(),
+                            method: "bus.post".into(),
+                            status,
+                            run_id: None,
+                            operation_idempotency_key: None,
+                        })
+                    })
+                    .unwrap();
+            }
+        }
+    }
+    let socket = dir.path().join("agentuxd.sock");
+    let engine = Engine::new(Store::open(&db).unwrap(), Arc::new(FakeExecutor::default()));
+    let (_stop_daemon, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            agentuxd::server::serve(engine, &socket, async {
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (out, mut logs) = tokio::sync::mpsc::unbounded_channel::<Out>();
+    tokio::spawn(command_loop(
+        NodeConfig {
+            command_url: format!("http://{address}"),
+            organization_id: "org".into(),
+            node_id: "node-01".into(),
+            token: "t".into(),
+            command_instance_id: None,
+        },
+        socket,
+        CommandOptions {
+            policy: Policy::default(),
+            pending: dir.path().join("pending.json"),
+        },
+        out,
+    ));
+
+    // Before it takes any command, the node says what it took over.
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the node connects")
+        .unwrap();
+    let took_over = loop {
+        match logs.try_recv() {
+            Ok(Out::Log(line)) if line.contains("left executing") => break line,
+            Ok(_) => continue,
+            Err(_) => panic!("the takeover is logged before the command connection opens"),
+        }
+    };
+    assert!(took_over.contains("left-running"), "{took_over}");
+    assert!(!took_over.contains("not-ours"), "{took_over}");
+    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+    ws.send(request("c1", "harness.list", json!({})))
+        .await
+        .unwrap();
+    assert!(answer(&mut ws).await["result"].is_array());
+
+    let status = |org: &str, id: &str| {
+        Store::open(&db)
+            .unwrap()
+            .read(|tx| tx.capture_checkpoint_sources(org, 0))
+            .unwrap()
+            .business_projections
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.state)
+            .map(|state| state["status"].as_str().unwrap().to_string())
+    };
+    assert_eq!(
+        status("org", "left-running").as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(
+        status("other-org", "not-ours").as_deref(),
+        Some("executing")
+    );
+}

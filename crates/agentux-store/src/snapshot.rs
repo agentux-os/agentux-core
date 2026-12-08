@@ -54,8 +54,10 @@ impl ProjectionKind {
         match self {
             Self::Approval | Self::Limit | Self::Run | Self::Session => SourceKind::Sourced,
             Self::Gate => SourceKind::Derived,
-            Self::Harness | Self::Node | Self::NodeAlert | Self::Task => SourceKind::Sourced,
-            Self::Artifact | Self::Command => SourceKind::Unavailable,
+            Self::Command | Self::Harness | Self::Node | Self::NodeAlert | Self::Task => {
+                SourceKind::Sourced
+            }
+            Self::Artifact => SourceKind::Unavailable,
         }
     }
 }
@@ -81,9 +83,6 @@ pub const fn checkpoint_capability_enabled() -> bool {
 pub fn unavailable_projections() -> Vec<UnavailableProjection> {
     ProjectionKind::ALL.into_iter().filter_map(|kind| {
         let reason = match kind {
-            ProjectionKind::Command => Some(
-                "durable storage exists, but the authenticated gateway command lifecycle producer is not connected",
-            ),
             ProjectionKind::Artifact => Some(
                 "generic artifact retrieval and producer inventory reconciliation are incomplete",
             ),

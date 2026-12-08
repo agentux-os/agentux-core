@@ -87,14 +87,41 @@ pub async fn command_loop(
     let mut answers = Answers::default();
     let mut backoff = Duration::from_secs(5);
     let mut said_down = false;
+    // Once per process, before any command runs: what an earlier process
+    // left executing is interrupted, not running.
+    let mut took_over = false;
     loop {
-        let client = match agentux_api::Client::connect(&socket).await {
+        let mut client = match agentux_api::Client::connect(&socket).await {
             Ok(client) => client,
             Err(_) => {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
         };
+        if !took_over {
+            match client
+                .interrupt_unfinished_commands(&config.organization_id)
+                .await
+            {
+                Ok(ids) => {
+                    took_over = true;
+                    if !ids.is_empty() {
+                        let _ = out.send(Out::Log(format!(
+                            "{} command(s) left executing by an earlier gateway are interrupted: {}",
+                            ids.len(),
+                            ids.join(", ")
+                        )));
+                    }
+                }
+                Err(e) => {
+                    let _ = out.send(Out::Log(format!(
+                        "cannot take over unfinished commands ({e}); trying again in 5 s"
+                    )));
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+        }
         let request = match connect_url(&config).into_client_request() {
             Ok(mut request) => {
                 if let Ok(value) = format!("Bearer {}", config.token).parse() {
