@@ -518,7 +518,14 @@ impl Messages {
         )
     }
 
-    pub fn heartbeat(&mut self, status: &str, active_runs: usize, waiting: usize) -> Value {
+    /// A `node.heartbeat` carrying the node's operational state (AUXP allows
+    /// `ready`, `draining` and `error`).
+    pub fn heartbeat(
+        &mut self,
+        status: NodeOperationalStatus,
+        active_runs: usize,
+        waiting: usize,
+    ) -> Value {
         let params = self.base(json!({
             "status": status,
             "capacity": { "activeRuns": active_runs, "waitingForHuman": waiting },
@@ -1162,7 +1169,7 @@ async fn run_loop(
                     let runs = client.list_runs().await.unwrap_or_default();
                     let active = runs.iter().filter(|r| !r.status.is_terminal()).count();
                     let waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
-                    outbox.push(messages.heartbeat("online", active, waiting));
+                    outbox.push(messages.heartbeat(node_state.status, active, waiting));
                     messages.commit_outbox(&outbox)?;
                 }
                 _ = harness_poll.tick() => {
@@ -1283,6 +1290,20 @@ fn handle_gateway_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeats_carry_an_auxp_operational_state() {
+        let mut messages = Messages::new(config(), None).unwrap();
+        for (status, wire) in [
+            (NodeOperationalStatus::Ready, "ready"),
+            (NodeOperationalStatus::Draining, "draining"),
+            (NodeOperationalStatus::Error, "error"),
+        ] {
+            let heartbeat = messages.heartbeat(status, 2, 1);
+            assert_eq!(heartbeat["params"]["status"], wire);
+            auxp::validate(&heartbeat).unwrap();
+        }
+    }
 
     #[test]
     fn snapshot_checkpoint_is_not_advertised_without_complete_sources() {
