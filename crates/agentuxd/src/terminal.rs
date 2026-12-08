@@ -154,6 +154,11 @@ impl Term {
     /// Marks the terminal exited and tells its clients. Only the first call
     /// counts.
     fn finish(&self, code: Option<i32>) {
+        // Unknown before anyone hears of the exit: a client that acts on
+        // `terminal_exit` must get "no terminal", never this one. Forgetting
+        // twice is harmless, so a second call may do it too.
+        let id = lock(&self.info).terminal_id.clone();
+        (self.forget)(&id);
         {
             let mut scroll = lock(&self.scroll);
             if scroll.exit.is_some() {
@@ -164,14 +169,12 @@ impl Term {
         }
         // Closes the master: whatever still holds the terminal gets SIGHUP.
         lock(&self.pty).take();
-        let id = {
+        {
             let mut info = lock(&self.info);
             info.state = TerminalState::Exited;
             info.exit_code = code;
-            info.terminal_id.clone()
-        };
+        }
         self.exited.send_replace(true);
-        (self.forget)(&id);
     }
 
     pub(crate) fn write(&self, data: &[u8]) -> Result<(), Error> {
