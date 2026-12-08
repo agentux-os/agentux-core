@@ -272,7 +272,12 @@ async fn handle(engine: &Engine, method: &str, params: Value) -> Result<Value, r
             to_value(
                 engine
                     .store()
-                    .write(|tx| tx.replace_harness_inventory(&params.harnesses))
+                    .write(|tx| {
+                        tx.observe_harness_inventory(
+                            &params.harnesses,
+                            &jiff::Timestamp::now().to_string(),
+                        )
+                    })
                     .map_err(Error::from),
             )
         }
