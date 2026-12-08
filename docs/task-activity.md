@@ -1,6 +1,6 @@
 # Task activity contract
 
-**Decision status: Proposed** (Core #117)
+**Decision status: Accepted** (2026-12-07, Core #117)
 
 ## Decision
 
@@ -48,7 +48,7 @@ between attempts. A role name or session ID must not be substituted for
 allows `attempt` to be omitted in its general activity schema, so Core's task
 ingestion rule is intentionally stricter and rejects task lifecycle events
 without it. Tightening the shared protocol requirement is a separate
-compatibility decision; this proposal does not silently change the schema.
+compatibility decision; this contract does not silently change the schema.
 For runtime-originated events, Core also binds the event's producer, `agentId`,
 `roleId`, and optional `sessionId` to the authenticated local harness/session
 that belongs to the run; an unbound actor identity is rejected.
@@ -126,8 +126,12 @@ loop identity, replay after restart, source collisions, organization
 isolation, and complete inventory/removal capture before the unavailable
 marker is removed. Runtime-created Tasks remain disabled until a runtime emits
 the typed events and Core can ingest, persist, replay, and reconcile their
-complete inventory; Core-owned tasks alone do not establish completeness for
-the combined task inventory.
+complete inventory. While that producer is disabled, Core rejects runtime task
+events, so no runtime-created task can exist and the Core-owned producer is the
+only enabled one: its complete inventory is the complete task inventory. Once
+runtime-created Tasks are enabled, Core-owned tasks alone no longer establish
+completeness, and Task becomes unavailable again until both inventories are
+complete.
 
 See [Core #117](https://github.com/agentux-os/agentux-core/issues/117) for the
 decision review and [Core #104](https://github.com/agentux-os/agentux-core/issues/104)
