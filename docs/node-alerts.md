@@ -8,9 +8,10 @@ enrolled with AgentUX Command. The Cockpit can therefore show the local source
 of truth without requiring a gateway or a Command connection.
 
 The node-alert contract assigns enrolled alert relay and authenticated
-organization/node scoping to the gateway. The gateway relay and durable Core
-records are implemented in Core #102; the concrete local alert producer is
-still unselected and no alert inventory is currently reported as complete.
+organization/node scoping to the gateway. The gateway relay, durable Core
+records and the first local producer (`harness-monitor`, below) are
+implemented in Core #102. The alert inventory is complete once Core has
+observed a harness inventory.
 
 The gateway relays sequenced Core-owned alert events and binds exported state
 to the authenticated organization and node identity.
@@ -110,6 +111,24 @@ wire shapes, including `state.currentState`, `kind: removed`, and
 `removedAtSequence`.
 
 ## Producers and snapshot gate
+
+### `harness-monitor`
+
+- **Condition:** a harness that is installed reports it is signed out
+  (`signedIn: false`). It cannot run work until someone signs in to its CLI.
+  A harness whose sign-in cannot be told opens nothing.
+- **Identity:** alert id `harness-<id>-signed-out`, code `harness_signed_out`,
+  condition key `harness:<id>`.
+- **Opens:** when a harness inventory shows the condition and the alert is not
+  already active. A recurrence after recovery reopens the same alert with a
+  new `firstObservedAt`.
+- **Resolves:** when an inventory shows the harness signed in again, or no
+  longer installed or reported.
+- **Observation:** every harness inventory the gateway delivers. The
+  inventory and the alerts it implies are written in one store transaction.
+  An unchanged inventory is no new observation and writes nothing, so
+  `lastObservedAt` is the last observed change. Alerts of other producers
+  are left as they are.
 
 Each concrete producer must document the actionable condition it observes, its
 stable condition key, when it opens or updates an alert, and the recovery rule

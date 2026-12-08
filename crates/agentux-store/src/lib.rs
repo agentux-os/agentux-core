@@ -845,6 +845,29 @@ impl Tx<'_> {
         Ok(Some(sequence))
     }
 
+    /// Records a harness inventory and, in the same transaction, the
+    /// `harness-monitor` alerts it implies (see [`harness_alerts`]). Alerts
+    /// of other producers are kept as they are. An unchanged inventory is no
+    /// new observation: nothing is written once both are initialized.
+    pub fn observe_harness_inventory(
+        &mut self,
+        harnesses: &[HarnessInfo],
+        observed_at: &str,
+    ) -> Result<Option<i64>> {
+        let changed = self.replace_harness_inventory(harnesses)?;
+        if changed.is_none() && self.node_alert_inventory_updated_sequence()?.is_some() {
+            return Ok(None);
+        }
+        let current: Vec<NodeAlertState> = self
+            .node_alert_projections()?
+            .into_iter()
+            .filter_map(|entry| entry.state)
+            .collect();
+        let alerts = harness_alerts(&current, harnesses, observed_at);
+        self.replace_node_alert_inventory(&alerts)?;
+        Ok(Some(self.last_event_seq()?))
+    }
+
     /// Replaces the complete alert inventory observed by Core. Per-alert
     /// changes, their event sequences and the inventory marker are atomic.
     pub fn replace_node_alert_inventory(
@@ -2696,3 +2719,77 @@ pub fn new_id() -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// The producer name of alerts derived from the harness inventory.
+pub const HARNESS_MONITOR: &str = "harness-monitor";
+
+/// The alert inventory after observing `harnesses`, starting from `current`.
+///
+/// Condition: a harness that is installed and reports it is signed out
+/// (`signedIn: false`) cannot run work until someone signs in, so it opens
+/// the active alert `harness-<id>-signed-out` (code `harness_signed_out`,
+/// condition key `harness:<id>`). A harness whose sign-in cannot be told
+/// opens nothing. Recovery: the harness reports it is signed in, or is no
+/// longer installed or reported; the alert is then `resolved`. A recurrence
+/// reopens the same alert. Alerts of other producers pass through unchanged.
+pub fn harness_alerts(
+    current: &[NodeAlertState],
+    harnesses: &[HarnessInfo],
+    observed_at: &str,
+) -> Vec<NodeAlertState> {
+    use agentux_api::NodeAlertStatus;
+    let mut alerts: BTreeMap<String, NodeAlertState> = current
+        .iter()
+        .map(|alert| (alert.alert_id.clone(), alert.clone()))
+        .collect();
+    let signed_out: BTreeMap<String, &HarnessInfo> = harnesses
+        .iter()
+        .filter(|h| h.installed && h.signed_in == Some(false))
+        .map(|h| (format!("harness-{}-signed-out", h.id), h))
+        .collect();
+    for (alert_id, harness) in &signed_out {
+        let already_active = alerts
+            .get(alert_id)
+            .is_some_and(|alert| alert.status == NodeAlertStatus::Active);
+        if already_active {
+            continue;
+        }
+        alerts.insert(
+            alert_id.clone(),
+            NodeAlertState {
+                alert_id: alert_id.clone(),
+                producer: HARNESS_MONITOR.into(),
+                code: "harness_signed_out".into(),
+                condition_key: format!("harness:{}", harness.id),
+                summary: format!(
+                    "The {} harness is installed but signed out; sign in to {} to use it.",
+                    harness.id, harness.command
+                ),
+                first_observed_at: observed_at.into(),
+                last_observed_at: observed_at.into(),
+                status: NodeAlertStatus::Active,
+            },
+        );
+    }
+    for alert in alerts.values_mut() {
+        if alert.producer != HARNESS_MONITOR
+            || alert.status != NodeAlertStatus::Active
+            || signed_out.contains_key(&alert.alert_id)
+        {
+            continue;
+        }
+        let id = alert
+            .condition_key
+            .strip_prefix("harness:")
+            .unwrap_or(&alert.condition_key);
+        let still_installed = harnesses.iter().any(|h| h.id == id && h.installed);
+        alert.status = NodeAlertStatus::Resolved;
+        alert.last_observed_at = observed_at.into();
+        alert.summary = if still_installed {
+            format!("The {id} harness is signed in again.")
+        } else {
+            format!("The {id} harness is no longer installed.")
+        };
+    }
+    alerts.into_values().collect()
+}

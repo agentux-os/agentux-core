@@ -97,12 +97,10 @@ async fn reports_the_node_its_agents_and_limits() {
         }
     };
     wait_for("harness.status").await;
+    // The first heartbeat races the relayed inventory: wait for it too.
+    wait_for("node.heartbeat").await;
     let methods = recorder.methods();
     assert_eq!(methods[0], "node.hello");
-    assert!(
-        methods.contains(&"node.heartbeat".to_string()),
-        "{methods:?}"
-    );
 
     engine
         .store()

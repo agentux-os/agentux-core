@@ -1878,3 +1878,140 @@ fn checkpoint_capture_keeps_rows_and_event_head_in_one_sqlite_read_snapshot() {
     assert_eq!(event_head, 0);
     assert_eq!(store.read(|tx| tx.last_event_seq()).unwrap(), 1);
 }
+
+fn signed_out(id: &str) -> agentux_api::rpc::HarnessInfo {
+    agentux_api::rpc::HarnessInfo {
+        signed_in: Some(false),
+        ..harness_info(id, true)
+    }
+}
+
+#[test]
+fn harness_alerts_open_on_sign_out_and_resolve_on_recovery() {
+    use agentux_api::NodeAlertStatus::{Active, Resolved};
+    let t0 = "2026-12-07T10:00:00Z";
+    let t1 = "2026-12-07T11:00:00Z";
+    let opened = crate::harness_alerts(
+        &[],
+        &[signed_out("codex"), harness_info("claude", true)],
+        t0,
+    );
+    assert_eq!(opened.len(), 1);
+    let alert = &opened[0];
+    assert_eq!(alert.alert_id, "harness-codex-signed-out");
+    assert_eq!(alert.producer, "harness-monitor");
+    assert_eq!(alert.code, "harness_signed_out");
+    assert_eq!(alert.condition_key, "harness:codex");
+    assert_eq!(alert.status, Active);
+    alert.validate().unwrap();
+
+    // Still signed out: the same alert, untouched.
+    assert_eq!(
+        crate::harness_alerts(&opened, &[signed_out("codex")], t1),
+        opened
+    );
+
+    // Signed in again: resolved, first observation kept.
+    let resolved = crate::harness_alerts(&opened, &[harness_info("codex", true)], t1);
+    assert_eq!(resolved[0].status, Resolved);
+    assert_eq!(resolved[0].first_observed_at, t0);
+    assert_eq!(resolved[0].last_observed_at, t1);
+    assert_eq!(resolved[0].summary, "The codex harness is signed in again.");
+    resolved[0].validate().unwrap();
+
+    // Uninstalled while signed out: resolved as no longer installed.
+    let gone = crate::harness_alerts(&opened, &[], t1);
+    assert_eq!(gone[0].status, Resolved);
+    assert_eq!(gone[0].summary, "The codex harness is no longer installed.");
+
+    // A recurrence reopens the same alert.
+    let again = crate::harness_alerts(&resolved, &[signed_out("codex")], t1);
+    assert_eq!(again[0].status, Active);
+    assert_eq!(again[0].first_observed_at, t1);
+
+    // Unknown sign-in opens nothing; other producers pass through.
+    let unknown = agentux_api::rpc::HarnessInfo {
+        signed_in: None,
+        ..harness_info("gemini", true)
+    };
+    let other = node_alert(Active, "2026-11-05T12:00:00Z");
+    let mut other = other;
+    other.producer = "disk-monitor".into();
+    let kept = crate::harness_alerts(&[other.clone()], &[unknown], t1);
+    assert_eq!(kept, vec![other]);
+}
+
+#[test]
+fn observing_the_harness_inventory_records_its_alerts_in_the_same_transaction() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .write(|tx| {
+            tx.replace_node_state(&node_state(agentux_api::NodeOperationalStatus::Ready, 0))
+        })
+        .unwrap();
+    let first = store
+        .write(|tx| tx.observe_harness_inventory(&[signed_out("codex")], "2026-12-07T10:00:00Z"))
+        .unwrap();
+    assert!(first.is_some());
+    let capture = store
+        .read(|tx| tx.capture_checkpoint_sources("org-a", now_ms()))
+        .unwrap();
+    assert!(
+        !capture.unavailable.iter().any(|entry| matches!(
+            entry.kind,
+            snapshot::ProjectionKind::Harness | snapshot::ProjectionKind::NodeAlert
+        )),
+        "{:?}",
+        capture.unavailable
+    );
+    let alerts: Vec<_> = capture
+        .node_alerts
+        .iter()
+        .filter_map(|a| a.state.clone())
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].alert_id, "harness-codex-signed-out");
+    assert_eq!(capture.captured_event_head, first.unwrap());
+
+    // The same inventory again is no new observation.
+    let head = store.read(|tx| tx.last_event_seq()).unwrap();
+    assert_eq!(
+        store
+            .write(|tx| tx.observe_harness_inventory(&[signed_out("codex")], "2026-12-07T10:05:00Z"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.read(|tx| tx.last_event_seq()).unwrap(), head);
+
+    // Signing in resolves it; the alert stays in the inventory as resolved.
+    store
+        .write(|tx| {
+            tx.observe_harness_inventory(&[harness_info("codex", true)], "2026-12-07T11:00:00Z")
+        })
+        .unwrap();
+    let capture = store
+        .read(|tx| tx.capture_checkpoint_sources("org-a", now_ms()))
+        .unwrap();
+    let alert = capture.node_alerts[0].state.clone().unwrap();
+    assert_eq!(alert.status, agentux_api::NodeAlertStatus::Resolved);
+}
+
+#[test]
+fn a_healthy_first_inventory_reports_an_empty_but_complete_alert_inventory() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .write(|tx| {
+            tx.observe_harness_inventory(&[harness_info("codex", true)], "2026-12-07T10:00:00Z")
+        })
+        .unwrap();
+    let capture = store
+        .read(|tx| tx.capture_checkpoint_sources("org-a", now_ms()))
+        .unwrap();
+    assert!(capture.node_alerts.is_empty());
+    assert!(
+        !capture
+            .unavailable
+            .iter()
+            .any(|entry| entry.kind == snapshot::ProjectionKind::NodeAlert)
+    );
+}
