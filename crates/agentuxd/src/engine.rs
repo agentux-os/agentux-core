@@ -254,6 +254,49 @@ impl Engine {
         self
     }
 
+    /// The daemon's startup check of the content store, before runs resume:
+    /// it cleans up what a crash left and records every live revision whose
+    /// bytes are missing or corrupt, which keeps the artifact inventory
+    /// unavailable. Returns what was cleaned up and the damaged revisions.
+    pub fn check_artifact_content(
+        &self,
+    ) -> Result<(
+        agentux_store::artifact_store::Recovery,
+        Vec<(String, String)>,
+    )> {
+        let Some(content) = self
+            .inner
+            .artifact_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Ok(Default::default());
+        };
+        let (referenced, live) = self.inner.store.read(|tx| {
+            Ok::<_, agentux_store::Error>((
+                tx.referenced_artifact_revisions()?,
+                tx.live_artifact_revisions()?,
+            ))
+        })?;
+        let recovery = content
+            .recover(&referenced)
+            .map_err(|e| Error::Internal(format!("cannot recover the artifact store: {e}")))?;
+        let damaged: Vec<(String, String)> = live
+            .into_iter()
+            .filter_map(|(revision, length)| {
+                content
+                    .verify(&revision, length)
+                    .err()
+                    .map(|e| (revision, e.to_string()))
+            })
+            .collect();
+        self.inner
+            .store
+            .write(|tx| tx.record_artifact_integrity(&damaged))?;
+        Ok((recovery, damaged))
+    }
+
     /// Publish verified bytes from a trusted producer. Content is committed
     /// before its SQLite reference, so a database failure can orphan a blob
     /// but can never expose a projection that points at missing content.

@@ -1066,6 +1066,20 @@ impl Tx<'_> {
                     .into(),
             });
         }
+        let damaged = self.damaged_artifact_revisions(organization_id)?;
+        if damaged > 0
+            && !unavailable
+                .iter()
+                .any(|entry| entry.kind == snapshot::ProjectionKind::Artifact)
+        {
+            unavailable.push(snapshot::UnavailableProjection {
+                kind: snapshot::ProjectionKind::Artifact,
+                reason: format!(
+                    "{damaged} live artifact revision(s) are missing from the content store \
+                     or do not match their digest"
+                ),
+            });
+        }
         if self.node_alert_inventory_updated_sequence()?.is_none() {
             unavailable.push(snapshot::UnavailableProjection {
                 kind: snapshot::ProjectionKind::NodeAlert,
@@ -1290,7 +1304,6 @@ impl Tx<'_> {
                 "artifact run is outside its organization ownership".into(),
             ));
         }
-        let agent_id = format!("session:{}", publication.session_id);
 
         if let Some(existing) = self.tx.query_row(
             "SELECT p.artifact_id, p.revision, p.sequence, p.byte_length, p.media_type,
@@ -1327,6 +1340,23 @@ impl Tx<'_> {
                 "artifact publisher session is not active".into(),
             ));
         }
+        // The agent is the one Core assigned to the task this session runs
+        // (docs/task-activity.md). Without it the publication has no truthful
+        // attribution, so it fails closed.
+        let agent_id: String = self
+            .tx
+            .query_row(
+                "SELECT agent_id FROM core_tasks
+                 WHERE run_id = ?1 AND session_id = ?2 AND role_id = ?3
+                   AND status IN ('running', 'blocked')
+                 ORDER BY rowid DESC LIMIT 1",
+                params![publication.run_id, publication.session_id, role_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                Error::Data("artifact publisher session runs no Core-assigned agent task".into())
+            })?;
 
         let active: Option<ActiveArtifactRow> = self
             .tx
@@ -1638,6 +1668,61 @@ impl Tx<'_> {
         )?;
         let _ = (producer_id, producer_key);
         Ok(Some(sequence))
+    }
+
+    /// Every content revision the registry references, live or retained.
+    pub fn referenced_artifact_revisions(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .tx
+            .prepare("SELECT DISTINCT revision FROM artifact_revisions")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The content revisions live artifacts point to, with their lengths.
+    pub fn live_artifact_revisions(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.tx.prepare(
+            "SELECT DISTINCT current_revision, byte_length FROM artifacts
+             WHERE removed_sequence IS NULL AND current_revision IS NOT NULL
+             ORDER BY current_revision",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (revision, length) = row?;
+            let length = u64::try_from(length)
+                .map_err(|_| Error::Data("artifact byte length is negative".into()))?;
+            Ok((revision, length))
+        })
+        .collect()
+    }
+
+    /// Replaces the outcome of the daemon's startup content check: each
+    /// live revision whose bytes are missing or corrupt, and why.
+    pub fn record_artifact_integrity(&mut self, problems: &[(String, String)]) -> Result<()> {
+        self.tx.execute("DELETE FROM artifact_integrity", [])?;
+        let now = now_ms();
+        for (revision, problem) in problems {
+            self.tx.execute(
+                "INSERT OR REPLACE INTO artifact_integrity (revision, problem, checked_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![revision, problem, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// How many of the organization's live artifact revisions the last
+    /// content check found missing or corrupt.
+    pub(crate) fn damaged_artifact_revisions(&self, organization_id: &str) -> Result<i64> {
+        Ok(self.tx.query_row(
+            "SELECT COUNT(DISTINCT i.revision) FROM artifact_integrity i
+             JOIN artifacts a ON a.current_revision = i.revision
+             WHERE a.organization_id = ?1 AND a.removed_sequence IS NULL",
+            [organization_id],
+            |row| row.get(0),
+        )?)
     }
 
     fn sync_command_pull_request_artifact(&mut self, record: &RunRecord) -> Result<()> {

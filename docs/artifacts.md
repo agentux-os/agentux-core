@@ -44,6 +44,10 @@ Core-only gates, project-level artifacts, or other producers without an
 agent/role identity stay local until a compatible protocol contract represents
 their true source.
 
+Core attributes a publication to the `agentId` of the Core task the
+publishing session runs (see [`task-activity.md`](task-activity.md)). A
+session with no running or blocked Core task cannot publish.
+
 Core now has a private content-addressed blob store and an opt-in session-bound
 AgentUX MCP publisher. The publisher accepts bounded text directly; importing
 from arbitrary host paths or fetching producer-supplied URLs remains out of
@@ -126,7 +130,11 @@ collection land.
   use a new publication ID while the artifact is active; after removal, a new
   publication creates a new artifact incarnation and ID. Startup recovery
   reconciles staged/orphaned blobs and verifies that every live projection
-  points to a present, digest-matching object.
+  points to a present, digest-matching object. The daemon does this at
+  startup, before runs resume. It removes staging files and blobs that no
+  registry row references, then records each live revision whose bytes are
+  missing or corrupt. While any is recorded for an organization,
+  `source_capture` reports `artifact` unavailable for it.
 
 Thirty days is the minimum content-retention window for superseded or removed
 versions. An active replay/outbox/checkpoint reference extends the hold beyond

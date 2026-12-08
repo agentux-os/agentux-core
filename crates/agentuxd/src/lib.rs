@@ -105,6 +105,19 @@ pub async fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .join("artifacts");
     let artifacts = agentux_store::artifact_store::ContentStore::open(artifact_root)?;
     let engine = Engine::with_settings(store, executor, settings).with_artifact_store(artifacts);
+    let (recovered, damaged) = engine.check_artifact_content()?;
+    if recovered.staged_removed + recovered.orphans_removed > 0 {
+        eprintln!(
+            "agentuxd: artifact store: removed {} unfinished and {} unreferenced blob(s) left by an earlier crash",
+            recovered.staged_removed, recovered.orphans_removed
+        );
+    }
+    for (revision, problem) in &damaged {
+        eprintln!(
+            "agentuxd: WARNING: artifact revision {revision} is unusable ({problem}); \
+             the artifact inventory stays unavailable"
+        );
+    }
     let resumed = engine.resume()?;
     let _limits = engine.watch_limits();
     eprintln!(

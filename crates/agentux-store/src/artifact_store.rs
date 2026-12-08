@@ -3,6 +3,7 @@
 //! This module deliberately accepts bytes only. Callers cannot choose a path,
 //! URL, or digest when publishing content.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,16 @@ pub struct StoredArtifact {
     pub sha256: String,
     /// Content length in bytes.
     pub byte_length: u64,
+}
+
+/// What startup recovery cleaned up.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    /// Staging files a crash left before their blob was promoted.
+    pub staged_removed: usize,
+    /// Promoted blobs no registry row references: their database commit
+    /// never happened.
+    pub orphans_removed: usize,
 }
 
 /// A private content-addressed blob store.
@@ -123,17 +134,47 @@ impl ContentStore {
         Ok(bytes)
     }
 
+    /// Startup recovery, before any publication: removes the staging files
+    /// a crash left and the blobs no registry row references. A referenced
+    /// blob is never touched.
+    pub fn recover(&self, referenced: &HashSet<String>) -> io::Result<Recovery> {
+        let mut recovery = Recovery::default();
+        for entry in fs::read_dir(&self.blobs)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(".artifact-") {
+                fs::remove_file(entry.path())?;
+                recovery.staged_removed += 1;
+            } else if is_digest(name) && !referenced.contains(name) {
+                fs::remove_file(entry.path())?;
+                recovery.orphans_removed += 1;
+            }
+        }
+        if recovery != Recovery::default() {
+            sync_dir(&self.blobs)?;
+        }
+        Ok(recovery)
+    }
+
+    /// Checks that the blob named by `digest` exists with `byte_length`
+    /// bytes and that its content hashes to `digest`.
+    pub fn verify(&self, digest: &str, byte_length: u64) -> io::Result<()> {
+        verify_file(&self.blob_path(digest)?, digest, byte_length)
+    }
+
     /// Return the store root.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     fn blob_path(&self, digest: &str) -> io::Result<PathBuf> {
-        if digest.len() != DIGEST_HEX_LEN
-            || !digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !is_digest(digest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "digest must be 64 lowercase hexadecimal characters",
@@ -141,6 +182,13 @@ impl ContentStore {
         }
         Ok(self.blobs.join(digest))
     }
+}
+
+fn is_digest(name: &str) -> bool {
+    name.len() == DIGEST_HEX_LEN
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn ensure_private_dir(path: &Path) -> io::Result<()> {

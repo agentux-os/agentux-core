@@ -1022,6 +1022,53 @@ async fn opted_in_agent_publishes_captures_and_removes_its_artifact() {
         b"# Release notes\nReady for review.\n"
     );
 
+    // Attributed to the agent Core assigned to the step's task, not a
+    // runtime identity.
+    let tasks = d
+        .engine
+        .store()
+        .read(|tx| tx.tasks_of_run(&run.id))
+        .unwrap();
+    let published_by = d
+        .engine
+        .store()
+        .read(|tx| tx.events_since(0, Some(&run.id)))
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event.body {
+            agentux_api::EventBody::ArtifactAvailable { artifact } => Some(artifact.agent_id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        tasks.iter().any(|task| task.agent_id == published_by),
+        "{published_by} is a Core task agent"
+    );
+
+    // The daemon's startup check: intact bytes pass; damaged ones are
+    // reported and keep the artifact inventory unavailable.
+    let (recovered, damaged) = d.engine.check_artifact_content().unwrap();
+    assert_eq!(recovered, Default::default());
+    assert!(damaged.is_empty(), "{damaged:?}");
+    let blob = f
+        .tmp
+        .path()
+        .join("artifacts/blobs")
+        .join(&artifact.revision);
+    let intact = std::fs::read(&blob).unwrap();
+    std::fs::write(&blob, b"tampered").unwrap();
+    let (_, damaged) = d.engine.check_artifact_content().unwrap();
+    assert_eq!(
+        damaged
+            .iter()
+            .map(|(revision, _)| revision)
+            .collect::<Vec<_>>(),
+        [&artifact.revision]
+    );
+    std::fs::write(&blob, intact).unwrap();
+    let (_, damaged) = d.engine.check_artifact_content().unwrap();
+    assert!(damaged.is_empty(), "{damaged:?}");
+
     d.engine
         .store()
         .write(|tx| {
