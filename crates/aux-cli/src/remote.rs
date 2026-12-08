@@ -658,6 +658,10 @@ impl Printer {
             EventBody::ArtifactRemoved { artifact } => {
                 println!("  artifact removed: {}", artifact.name)
             }
+            EventBody::TaskChanged { task } => println!(
+                "  task {} ({}, attempt {}): {}",
+                task.task_name, task.status, task.attempt, task.summary
+            ),
             EventBody::Project { .. }
             | EventBody::Limits { .. }
             | EventBody::HarnessStatus { .. }

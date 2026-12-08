@@ -320,6 +320,47 @@ const MIGRATIONS: &[&str] = &[
         retired_sequence INTEGER
     );
     ",
+    // Core-owned agent tasks (docs/task-activity.md): one logical task per
+    // agent step and loop iteration of a Command-owned run. A retry keeps the
+    // row and raises `attempt`; a loop back to the step starts a new
+    // iteration, recorded explicitly when the run loops.
+    "
+    CREATE TABLE core_tasks (
+        task_id         TEXT PRIMARY KEY,
+        run_id          TEXT NOT NULL REFERENCES runs (id),
+        step_index      INTEGER NOT NULL,
+        iteration       INTEGER NOT NULL CHECK (iteration >= 1),
+        step            TEXT NOT NULL,
+        organization_id TEXT NOT NULL,
+        mission_id      TEXT NOT NULL,
+        command_run_id  TEXT NOT NULL,
+        agent_id        TEXT NOT NULL,
+        role_id         TEXT NOT NULL,
+        attempt         INTEGER NOT NULL CHECK (attempt >= 1),
+        session_id      TEXT,
+        status          TEXT NOT NULL,
+        attempt_row_id  INTEGER,
+        revision        INTEGER NOT NULL,
+        UNIQUE (run_id, step_index, iteration)
+    );
+    CREATE INDEX core_tasks_attempt ON core_tasks (attempt_row_id);
+
+    CREATE TABLE core_task_iterations (
+        run_id     TEXT NOT NULL REFERENCES runs (id),
+        step_index INTEGER NOT NULL,
+        iteration  INTEGER NOT NULL CHECK (iteration >= 1),
+        PRIMARY KEY (run_id, step_index)
+    );
+
+    -- The first step attempt the task producer covers: agent work of runs
+    -- already going when it was installed has no task identity.
+    CREATE TABLE core_task_producer (
+        id               INTEGER PRIMARY KEY CHECK (id = 1),
+        first_attempt_id INTEGER NOT NULL
+    );
+    INSERT INTO core_task_producer (id, first_attempt_id)
+        SELECT 1, COALESCE(MAX(id), 0) + 1 FROM step_attempts;
+    ",
 ];
 
 /// The schema version this build writes.

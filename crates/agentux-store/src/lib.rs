@@ -37,6 +37,9 @@ pub mod artifact;
 pub mod artifact_store;
 mod schema;
 pub mod snapshot;
+mod task;
+
+pub use task::TaskRecord;
 
 /// Where a run is within its current step. Persisted, so the engine knows
 /// what to do next after a restart.
@@ -1055,6 +1058,14 @@ impl Tx<'_> {
                     .into(),
             });
         }
+        if self.tasks_predate_producer(organization_id)? {
+            unavailable.push(snapshot::UnavailableProjection {
+                kind: snapshot::ProjectionKind::Task,
+                reason: "a run active when the task producer was installed still has agent work \
+                         without task identity"
+                    .into(),
+            });
+        }
         if self.node_alert_inventory_updated_sequence()?.is_none() {
             unavailable.push(snapshot::UnavailableProjection {
                 kind: snapshot::ProjectionKind::NodeAlert,
@@ -1996,6 +2007,7 @@ impl Tx<'_> {
                 run: record.run.clone(),
             },
         )?;
+        self.settle_tasks(&record.run)?;
         self.sync_command_pull_request_artifact(record)
     }
 
@@ -2047,6 +2059,7 @@ impl Tx<'_> {
                 run: record.run.clone(),
             },
         )?;
+        self.settle_tasks(&record.run)?;
         self.sync_command_pull_request_artifact(record)
     }
 
@@ -2162,6 +2175,7 @@ impl Tx<'_> {
                 attempt: attempt.clone(),
             },
         )?;
+        self.task_attempt_finished(&attempt)?;
         Ok(attempt)
     }
 
@@ -2221,6 +2235,7 @@ impl Tx<'_> {
                 request: request.clone(),
             },
         )?;
+        self.task_request_opened(&request)?;
         Ok(request)
     }
 
@@ -2244,6 +2259,7 @@ impl Tx<'_> {
                 request: request.clone(),
             },
         )?;
+        self.task_request_resolved(&request)?;
         Ok(request)
     }
 
@@ -2368,7 +2384,8 @@ impl Tx<'_> {
             EventBody::Session {
                 session: session.clone(),
             },
-        )
+        )?;
+        self.bind_task_session(session)
     }
 
     /// Writes `session` back, bumping `updated_at`, and emits a session

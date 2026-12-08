@@ -54,8 +54,8 @@ impl ProjectionKind {
         match self {
             Self::Approval | Self::Limit | Self::Run | Self::Session => SourceKind::Sourced,
             Self::Gate => SourceKind::Derived,
-            Self::Harness | Self::Node | Self::NodeAlert => SourceKind::Sourced,
-            Self::Artifact | Self::Command | Self::Task => SourceKind::Unavailable,
+            Self::Harness | Self::Node | Self::NodeAlert | Self::Task => SourceKind::Sourced,
+            Self::Artifact | Self::Command => SourceKind::Unavailable,
         }
     }
 }
@@ -86,9 +86,6 @@ pub fn unavailable_projections() -> Vec<UnavailableProjection> {
             ),
             ProjectionKind::Artifact => Some(
                 "generic artifact retrieval and producer inventory reconciliation are incomplete",
-            ),
-            ProjectionKind::Task => Some(
-                "durable storage exists, but the typed task lifecycle producer is not connected",
             ),
             _ => None,
         }?;

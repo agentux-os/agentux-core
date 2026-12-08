@@ -106,6 +106,16 @@ identity in untrusted event data. For local standalone runs, `Run.origin` is
 absent and the task remains local, not eligible for an organization-scoped
 snapshot.
 
+## Implementation
+
+Core implements the Core-owned producer in `agentux-store` (`task.rs`):
+`start_task` when an agent step attempt starts, `begin_task_iteration` when the
+engine loops back, and store hooks on attempt completion, run completion,
+session opening and permission or question requests. Each change commits the
+task row, its snapshot projection and its `task_changed` event in one SQLite
+transaction. The gateway maps that event to `execution.activity`. Runtime task
+events stay disabled, so Core-owned tasks are the complete task inventory.
+
 ## Implementation gate
 
 Task remains `unavailable` in `snapshots.source_capture` until Core has a

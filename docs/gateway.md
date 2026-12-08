@@ -36,10 +36,14 @@ Node status and harness inventory changes are first persisted by Core with a loc
 
 `execution.activity.v1` is offered in `node.hello` and used only when Command returns it in `acceptedCapabilities`. The current Core emits `tool_started`, `tool_completed` and `tool_failed` when the ACP adapter reports the corresponding status. It does not infer task trees, delegation, progress percentages or artifacts from provider-specific data. `node.event_replay.v1` is negotiated the same way.
 
-Core's proposed task ownership, identity, retry, and snapshot completeness rules
-are documented in [task-activity.md](task-activity.md). No task events are
-emitted until the authoritative producer and durable recovery path are
-implemented.
+Core also emits `task_created`, `task_status_changed`, `task_completed` and
+`task_failed` for its own agent work in Command-owned runs, under the
+[task activity contract](task-activity.md). The gateway maps each
+`task_changed` event to `execution.activity` with the identity, attempt and
+activity id Core committed in SQLite, so a replay sends the same ids. It sends
+a task only when its run origin's organization matches the enrollment, and only
+once Command accepted `execution.activity.v1`. Runtime-reported tasks are not
+accepted.
 
 Generic artifact publication and retrieval are not implemented. The proposed
 Core ownership and content lifecycle are documented in
