@@ -297,6 +297,74 @@ impl Engine {
         Ok((recovery, damaged))
     }
 
+    /// One chunk of an artifact revision for the gateway's `artifact.get`
+    /// (Protocol ADR 0020): only the organization owning the artifact's run
+    /// reads it, only at a revision it published, and only while that
+    /// revision is current or retained. An unknown artifact, a wrong digest
+    /// and another organization's artifact all answer the same not found.
+    pub fn read_artifact_chunk(
+        &self,
+        request: &agentux_api::rpc::ReadArtifactChunk,
+    ) -> Result<agentux_api::rpc::ArtifactChunk> {
+        if request.max_bytes == 0 || request.max_bytes > agentux_api::rpc::MAX_ARTIFACT_CHUNK_BYTES
+        {
+            return Err(Error::InvalidParams(format!(
+                "maxBytes must be 1..={}",
+                agentux_api::rpc::MAX_ARTIFACT_CHUNK_BYTES
+            )));
+        }
+        let access = self.inner.store.read(|tx| {
+            tx.artifact_revision_access(
+                &request.organization_id,
+                &request.artifact_id,
+                &request.sha256,
+                now_ms(),
+            )
+        })?;
+        let Some((media_type, byte_length, readable)) = access else {
+            return Err(Error::NotFound(
+                "the artifact revision is not available".into(),
+            ));
+        };
+        if !readable {
+            return Err(Error::Conflict(
+                "the artifact revision is gone: its retention ended".into(),
+            ));
+        }
+        // An empty revision is one empty chunk at offset zero; any other
+        // chunk makes progress.
+        if (byte_length == 0 && request.offset != 0)
+            || (byte_length > 0 && request.offset >= byte_length)
+        {
+            return Err(Error::InvalidParams(
+                "offset is outside the artifact revision".into(),
+            ));
+        }
+        let content = self
+            .inner
+            .artifact_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| Error::Internal("artifact storage is not configured".into()))?;
+        let bytes = content
+            .read_range(
+                &request.sha256,
+                byte_length,
+                request.offset,
+                request.max_bytes,
+            )
+            .map_err(|e| Error::Internal(format!("the artifact content is unreadable: {e}")))?;
+        Ok(agentux_api::rpc::ArtifactChunk {
+            artifact_id: request.artifact_id.clone(),
+            sha256: request.sha256.clone(),
+            media_type,
+            byte_length,
+            offset: request.offset,
+            data_base64: agentux_api::encode_bytes(&bytes),
+        })
+    }
+
     /// Publish verified bytes from a trusted producer. Content is committed
     /// before its SQLite reference, so a database failure can orphan a blob
     /// but can never expose a projection that points at missing content.

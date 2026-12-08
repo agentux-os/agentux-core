@@ -308,6 +308,42 @@ fn artifact_publication_is_bound_idempotent_and_tombstoned() {
             .unwrap()
             .is_none()
     );
+
+    // artifact.get: the removed revision stays readable while retained, is
+    // gone once retention ends, and is never another organization's.
+    let access = |organization_id: &str, now: i64| {
+        store
+            .read(|tx| {
+                tx.artifact_revision_access(
+                    organization_id,
+                    &first.artifact_id,
+                    &updated.revision,
+                    now,
+                )
+            })
+            .unwrap()
+    };
+    let (media_type, byte_length, readable) = access("org-a", now_ms()).unwrap();
+    assert_eq!(media_type, "text/markdown");
+    assert_eq!(byte_length, b"updated".len() as u64);
+    assert!(readable, "retained after removal");
+    assert!(
+        !access("org-a", i64::MAX).unwrap().2,
+        "gone after retention"
+    );
+    assert!(access("org-b", now_ms()).is_none());
+    assert!(
+        store
+            .read(|tx| tx.artifact_revision_access(
+                "org-a",
+                &first.artifact_id,
+                &"0".repeat(64),
+                now_ms()
+            ))
+            .unwrap()
+            .is_none(),
+        "a digest the artifact never had"
+    );
 }
 
 #[test]

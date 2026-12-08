@@ -51,6 +51,9 @@ pub struct CommandOptions {
     pub policy: Policy,
     /// Where held commands wait ([`crate::commands::pending_path`]).
     pub pending: PathBuf,
+    /// The capabilities Command accepted, kept current by the event loop;
+    /// [`crate::run`] connects it.
+    pub accepted: crate::Negotiated,
 }
 
 /// `wss://command/v1/protocol/connect?nodeId=...` from the config's URL.
@@ -176,6 +179,7 @@ pub async fn command_loop(
             client,
             config.clone(),
             options.policy.clone(),
+            options.accepted.clone(),
             pending,
             answers,
             jobs_rx,
@@ -249,6 +253,7 @@ async fn worker(
     mut client: agentux_api::Client,
     config: NodeConfig,
     policy: Policy,
+    accepted: crate::Negotiated,
     pending: Pending,
     mut answers: Answers,
     mut jobs: UnboundedReceiver<Value>,
@@ -264,6 +269,7 @@ async fn worker(
                     &mut client,
                     &config,
                     &policy,
+                    &accepted,
                     &pending,
                     &mut answers,
                     &request,

@@ -580,6 +580,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                     agentux_gateway::commands::policy_path(),
                 )?,
                 pending: agentux_gateway::commands::pending_path().ok_or("HOME is not set")?,
+                accepted: Default::default(),
             };
             eprintln!(
                 "agentux-gateway: reporting {} to {}",

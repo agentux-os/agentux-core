@@ -45,12 +45,30 @@ a task only when its run origin's organization matches the enrollment, and only
 once Command accepted `execution.activity.v1`. Runtime-reported tasks are not
 accepted.
 
-Generic artifact publication and retrieval are not implemented. The proposed
-Core ownership and content lifecycle are documented in
-[artifacts.md](artifacts.md) and the
-[design](superpowers/specs/2026-11-06-core-118-generic-artifacts-design.md);
-the gateway must not advertise `artifact://` references as remotely
-downloadable until authenticated dereference and removal/recovery are defined.
+Generic artifacts follow [artifacts.md](artifacts.md) and Protocol ADR 0020
+(`artifact.lifecycle.v1`). The gateway implements both sides of that
+capability, but uses them only when Command accepted it together with
+`execution.activity.v1`, `node.event_replay.v1` and
+`node.snapshot_checkpoint.v1`:
+
+- **Activities:** Core's `artifact_available` and `artifact_removed` events
+  become activities, with the Command run id, the Core task agent and an
+  `artifact://<nodeId>/<artifactId>/<sha256>` reference to the exact revision.
+  Only artifacts of the enrolled organization are sent.
+- **`artifact.get`:** Command reads a revision in chunks of at most 256 KiB
+  (`commandId`, `artifactId`, `sha256`, `offset`, `maxBytes`). Core serves it
+  only to the organization owning the artifact's run, only at a revision that
+  artifact published, and only while the revision is current or retained.
+  Removed content stays readable for its 30-day retention and then answers that
+  it is gone. An unknown artifact, a wrong digest and another organization's
+  artifact all answer the same error, with no bytes. A chunk is a read of
+  immutable content, so it is neither recorded as a command lifecycle nor
+  cached. Each chunk is checked against the protocol bounds before it is sent.
+
+Command only accepts what `node.hello` offers, and the gateway does not offer
+`artifact.lifecycle.v1` or `node.snapshot_checkpoint.v1` yet. They will be
+offered together once checkpoints are produced (Core #97), so until then no
+artifact activity or chunk leaves the node.
 
 The node-alert contract assigns enrolled alert relay and authenticated organization/node scoping to the gateway. The relay is implemented; selecting and connecting a concrete local alert producer remains tracked in Core #102. See the [node alert contract](node-alerts.md). The gateway does not derive alerts from heartbeat or harness polling; Command derives fleet presence separately.
 

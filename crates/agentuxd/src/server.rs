@@ -290,6 +290,10 @@ async fn handle(engine: &Engine, method: &str, params: Value) -> Result<Value, r
                     .map_err(Error::from),
             )
         }
+        method::ARTIFACTS_READ_CHUNK => {
+            let request: rpc::ReadArtifactChunk = parse(params)?;
+            to_value(engine.read_artifact_chunk(&request))
+        }
         method::COMMANDS_INTERRUPT_UNFINISHED => {
             let params: rpc::InterruptUnfinishedCommands = parse(params)?;
             to_value(

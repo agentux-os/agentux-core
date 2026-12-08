@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -166,6 +166,37 @@ impl ContentStore {
     /// bytes and that its content hashes to `digest`.
     pub fn verify(&self, digest: &str, byte_length: u64) -> io::Result<()> {
         verify_file(&self.blob_path(digest)?, digest, byte_length)
+    }
+
+    /// Reads up to `max` bytes at `offset` of the blob named by `digest`,
+    /// which must hold exactly `byte_length` bytes. The startup check
+    /// verified its digest; a client verifies the bytes it assembles.
+    pub fn read_range(
+        &self,
+        digest: &str,
+        byte_length: u64,
+        offset: u64,
+        max: u64,
+    ) -> io::Result<Vec<u8>> {
+        let mut file = open_read_no_follow(&self.blob_path(digest)?)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() != byte_length {
+            return Err(invalid_data(
+                "artifact blob does not match its recorded length",
+            ));
+        }
+        if offset > byte_length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset is past the end of the artifact",
+            ));
+        }
+        let wanted = usize::try_from((byte_length - offset).min(max))
+            .map_err(|_| invalid_data("artifact chunk is too large"))?;
+        file.seek(io::SeekFrom::Start(offset))?;
+        let mut bytes = vec![0; wanted];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
 
     /// Return the store root.
