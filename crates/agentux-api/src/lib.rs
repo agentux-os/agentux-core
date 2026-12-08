@@ -624,8 +624,13 @@ pub struct NodeAlertState {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactActivity {
     pub activity_id: String,
+    /// The organization of the run's `RunOrigin`.
+    pub organization_id: String,
     pub mission_id: String,
+    /// The local run.
     pub run_id: String,
+    /// The Command run of the run's `RunOrigin`: the `runId` Command knows.
+    pub command_run_id: String,
     pub agent_id: String,
     pub role_id: String,
     pub session_id: String,

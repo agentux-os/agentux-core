@@ -203,6 +203,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &request("c1", "harness.list", json!({})),
@@ -221,6 +222,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut restarted_answers,
         &request("c1", "harness.list", json!({})),
@@ -239,6 +241,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &other_node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &request("c2", "harness.list", json!({})),
@@ -249,6 +252,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &request("c3", "harness.list", json!({"apiKey": "x"})),
@@ -263,6 +267,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &foreign,
@@ -275,6 +280,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &other_org,
@@ -287,6 +293,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         &mut client,
         &node,
         &policy,
+        &Default::default(),
         &pending,
         &mut answers,
         &request("c4", "shell.exec", json!({})),
@@ -304,10 +311,28 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         "run.start",
         json!({"repository": "https://github.com/acme/app", "prompt": "Fix it"}),
     );
-    let held = commands::handle(&mut client, &node, &policy, &pending, &mut answers, &start).await;
+    let held = commands::handle(
+        &mut client,
+        &node,
+        &policy,
+        &Default::default(),
+        &pending,
+        &mut answers,
+        &start,
+    )
+    .await;
     assert_eq!(held.response["error"]["code"], commands::HELD);
     assert_eq!(held.event.as_ref().unwrap().0, "command.denied");
-    let again = commands::handle(&mut client, &node, &policy, &pending, &mut answers, &start).await;
+    let again = commands::handle(
+        &mut client,
+        &node,
+        &policy,
+        &Default::default(),
+        &pending,
+        &mut answers,
+        &start,
+    )
+    .await;
     assert_eq!(again.response, held.response);
     assert!(again.event.is_none());
     assert_eq!(pending.list().len(), 1);
@@ -338,4 +363,214 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
 
     stop_daemon.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_get_serves_chunks_only_once_the_lifecycle_is_negotiated() {
+    use agentux_api::{Run, RunStatus, Session, SessionState, SessionUsage, StepKind};
+    use agentux_gateway::commands::{self, Answers, Pending};
+    use agentux_gateway::policy::Policy;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("agentuxd.db")).unwrap();
+    let content =
+        agentux_store::artifact_store::ContentStore::open(dir.path().join("artifacts")).unwrap();
+    // 300 KiB: two chunks.
+    let bytes: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+    let published = store
+        .write(|tx| {
+            let project = tx.register_project("app", dir.path().to_str().unwrap())?;
+            let record = agentux_store::RunRecord {
+                run: Run {
+                    id: "run-1".into(),
+                    project_id: project.id.clone(),
+                    title: "Report".into(),
+                    prompt: Some("Write the report".into()),
+                    issue: None,
+                    branch: None,
+                    worktree: None,
+                    steps: vec![StepKind::Implement],
+                    step_index: 0,
+                    step: StepKind::Implement,
+                    status: RunStatus::Running,
+                    roles: [("implementer".to_string(), "claude-code".to_string())].into(),
+                    checks: vec![],
+                    gate_attempt: 0,
+                    gate_max_attempts: 3,
+                    review_round: 0,
+                    review_max_rounds: 0,
+                    budget_usd: None,
+                    started_at: 0,
+                    updated_at: 0,
+                    finished_at: None,
+                    pull_request: None,
+                    activity: "implementing".into(),
+                    error: None,
+                    cost_usd: 0.0,
+                    sessions: BTreeMap::new(),
+                    models: BTreeMap::new(),
+                    origin: Some(agentux_api::RunOrigin {
+                        organization_id: "org".into(),
+                        mission_id: "mission-1".into(),
+                        command_run_id: "command-run-1".into(),
+                        definition_version: None,
+                    }),
+                    agent_isolation: None,
+                },
+                phase: agentux_store::Phase::Setup,
+                loops: BTreeMap::new(),
+                feedback: None,
+                config_yaml: None,
+                base_commit: None,
+            };
+            tx.insert_run(&record)?;
+            tx.insert_session(&Session {
+                id: "session-1".into(),
+                run_id: "run-1".into(),
+                project_id: project.id,
+                role: "implementer".into(),
+                harness: "claude-code".into(),
+                model: None,
+                state: SessionState::Active,
+                cwd: "/src/app".into(),
+                usage: SessionUsage::default(),
+                started_at: 0,
+                updated_at: 0,
+                ended_at: None,
+                vendor_session_id: None,
+            })?;
+            let attempt = tx.start_attempt("run-1", 0, StepKind::Implement)?;
+            tx.start_task(&attempt, "implementer")?;
+            tx.publish_artifact(
+                &agentux_store::artifact::Publication {
+                    organization_id: "org".into(),
+                    run_id: "run-1".into(),
+                    session_id: "session-1".into(),
+                    producer_id: "agentux-bus".into(),
+                    producer_key: "report".into(),
+                    publication_id: "publication-1".into(),
+                    name: "Report".into(),
+                    media_type: "text/plain".into(),
+                },
+                &content.put_verified(&bytes).unwrap(),
+            )
+        })
+        .unwrap();
+
+    let socket = dir.path().join("agentuxd.sock");
+    let engine = Engine::new(store, Arc::new(FakeExecutor::default())).with_artifact_store(content);
+    let (_stop_daemon, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            agentuxd::server::serve(engine, &socket, async {
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut client = agentux_api::Client::connect(&socket).await.unwrap();
+    let policy = Policy::default();
+    let pending = Pending::new(dir.path().join("pending.json"));
+    let mut answers = Answers::default();
+    let node = NodeConfig {
+        command_url: "http://localhost:9".into(),
+        organization_id: "org".into(),
+        node_id: "node-01".into(),
+        token: "t".into(),
+        command_instance_id: None,
+    };
+    let get = |id: &str, sha256: &str, offset: u64, max_bytes: u64| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "artifact.get", "params": {
+            "protocolVersion": "v1", "organizationId": "org", "nodeId": "node-01",
+            "messageId": id, "occurredAt": "2026-12-08T12:00:00Z", "commandId": id,
+            "artifactId": published.artifact_id, "sha256": sha256,
+            "offset": offset, "maxBytes": max_bytes,
+        }})
+    };
+    let revision = published.revision.clone();
+
+    // Before Command accepted the whole artifact lifecycle: no bytes.
+    let partial = agentux_gateway::Negotiated::new(
+        agentux_gateway::ARTIFACT_LIFECYCLE[..3]
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    );
+    let refused = commands::handle(
+        &mut client,
+        &node,
+        &policy,
+        &partial,
+        &pending,
+        &mut answers,
+        &get("g0", &revision, 0, 262_144),
+    )
+    .await;
+    assert_eq!(
+        refused.response["error"]["code"],
+        commands::DENIED,
+        "{}",
+        refused.response
+    );
+    assert!(refused.response.get("result").is_none());
+
+    let negotiated = agentux_gateway::Negotiated::new(
+        agentux_gateway::ARTIFACT_LIFECYCLE
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    );
+    let mut assembled = Vec::new();
+    for (id, offset) in [("g1", 0u64), ("g2", 262_144)] {
+        let handled = commands::handle(
+            &mut client,
+            &node,
+            &policy,
+            &negotiated,
+            &pending,
+            &mut answers,
+            &get(id, &revision, offset, 262_144),
+        )
+        .await;
+        let chunk = &handled.response["result"];
+        assert_eq!(chunk["offset"], offset, "{}", handled.response);
+        assert_eq!(chunk["byteLength"], bytes.len());
+        assert_eq!(chunk["sha256"], revision.as_str());
+        assert_eq!(chunk["mediaType"], "text/plain");
+        assembled.extend(agentux_api::decode_bytes(chunk["dataBase64"].as_str().unwrap()).unwrap());
+    }
+    assert_eq!(assembled, bytes);
+
+    for (id, sha256, offset, max_bytes) in [
+        ("g3", "0".repeat(64), 0, 262_144),
+        ("g4", revision.clone(), 0, 0),
+        ("g5", revision.clone(), bytes.len() as u64, 1),
+    ] {
+        let handled = commands::handle(
+            &mut client,
+            &node,
+            &policy,
+            &negotiated,
+            &pending,
+            &mut answers,
+            &get(id, &sha256, offset, max_bytes),
+        )
+        .await;
+        assert!(
+            handled.response.get("result").is_none(),
+            "{id}: {}",
+            handled.response
+        );
+        assert!(
+            handled.response["error"].is_object(),
+            "{id}: {}",
+            handled.response
+        );
+    }
 }

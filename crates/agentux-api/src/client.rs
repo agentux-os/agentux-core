@@ -129,6 +129,14 @@ impl Client {
         .await
     }
 
+    /// One chunk of an artifact revision the organization may read.
+    pub async fn read_artifact_chunk(
+        &mut self,
+        request: &rpc::ReadArtifactChunk,
+    ) -> Result<rpc::ArtifactChunk, ClientError> {
+        self.call(rpc::method::ARTIFACTS_READ_CHUNK, request).await
+    }
+
     /// Replaces the local node's durable operational state.
     pub async fn replace_node_state(
         &mut self,

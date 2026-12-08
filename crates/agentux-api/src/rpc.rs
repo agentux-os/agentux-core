@@ -31,6 +31,9 @@ pub mod method {
     /// A gateway process starting: commands a previous one left executing
     /// become interrupted ([`super::InterruptUnfinishedCommands`]).
     pub const COMMANDS_INTERRUPT_UNFINISHED: &str = "commands.interrupt_unfinished";
+    /// One chunk of an artifact revision, for the gateway's `artifact.get`
+    /// ([`super::ReadArtifactChunk`], [`super::ArtifactChunk`]).
+    pub const ARTIFACTS_READ_CHUNK: &str = "artifacts.read_chunk";
     /// Persist the local node's complete operational state.
     pub const NODE_STATE_REPLACE: &str = "nodes.state_replace";
     /// Persist a complete alert inventory observed by the trusted local producer.
@@ -366,6 +369,37 @@ pub struct CommandProjectionUpdate {
     /// Other handlers must not claim operation-level replay safety.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_idempotency_key: Option<String>,
+}
+
+/// The most bytes one artifact chunk carries (Protocol ADR 0020).
+pub const MAX_ARTIFACT_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// A chunk of an artifact revision that the authenticated gateway asks for
+/// on behalf of its organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadArtifactChunk {
+    pub organization_id: String,
+    pub artifact_id: String,
+    /// The revision: its lowercase SHA-256.
+    pub sha256: String,
+    pub offset: u64,
+    /// 1..=[`MAX_ARTIFACT_CHUNK_BYTES`].
+    pub max_bytes: u64,
+}
+
+/// One chunk of an artifact revision (AUXP `artifact.get` result).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactChunk {
+    pub artifact_id: String,
+    pub sha256: String,
+    pub media_type: String,
+    /// The whole revision's length.
+    pub byte_length: u64,
+    pub offset: u64,
+    /// The chunk, base64 (standard alphabet, padded).
+    pub data_base64: String,
 }
 
 /// The organization whose unfinished commands a starting gateway takes over.

@@ -95,6 +95,9 @@ pub struct RunRecord {
     pub base_commit: Option<String>,
 }
 
+/// Media type, length, retention end, current revision and removal of an
+/// artifact revision.
+type RevisionAccessRow = (String, i64, i64, Option<String>, Option<i64>);
 type ActiveArtifactRow = (
     String,
     Option<String>,
@@ -1479,8 +1482,10 @@ impl Tx<'_> {
         let sequence = if changed {
             let activity = ArtifactActivity {
                 activity_id: format!("artifact-{}", new_id()),
+                organization_id: publication.organization_id.clone(),
                 mission_id: origin.mission_id.clone(),
                 run_id: publication.run_id.clone(),
+                command_run_id: origin.command_run_id.clone(),
                 agent_id: agent_id.clone(),
                 role_id: role_id.clone(),
                 session_id: publication.session_id.clone(),
@@ -1625,8 +1630,10 @@ impl Tx<'_> {
         .map_err(|_| Error::Data("artifact byte length is negative".into()))?;
         let activity = ArtifactActivity {
             activity_id: format!("artifact-{}", new_id()),
+            organization_id: organization_id.into(),
             mission_id: origin.mission_id,
             run_id: run_id.clone(),
+            command_run_id: origin.command_run_id,
             agent_id,
             role_id,
             session_id: original_session,
@@ -1668,6 +1675,50 @@ impl Tx<'_> {
         )?;
         let _ = (producer_id, producer_key);
         Ok(Some(sequence))
+    }
+
+    /// Whether the organization may read an artifact revision, for the
+    /// gateway's `artifact.get`: its media type, length and whether it is
+    /// still readable (current, or within retention). `None` when the
+    /// organization has no such artifact at that revision (a wrong digest,
+    /// another organization's artifact, a run no longer of the organization).
+    pub fn artifact_revision_access(
+        &self,
+        organization_id: &str,
+        artifact_id: &str,
+        revision: &str,
+        now: i64,
+    ) -> Result<Option<(String, u64, bool)>> {
+        let row: Option<RevisionAccessRow> = self
+            .tx
+            .query_row(
+                "SELECT r.media_type, r.byte_length, r.retain_until_ms,
+                        a.current_revision, a.removed_sequence
+                 FROM artifact_revisions r
+                 JOIN artifacts a
+                   ON a.organization_id = r.organization_id AND a.artifact_id = r.artifact_id
+                 JOIN runs ON runs.id = a.run_id
+                 WHERE r.organization_id = ?1 AND r.artifact_id = ?2 AND r.revision = ?3
+                   AND json_extract(runs.origin, '$.organizationId') = ?1",
+                params![organization_id, artifact_id, revision],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((media_type, byte_length, retain_until, current, removed)) = row else {
+            return Ok(None);
+        };
+        let byte_length = u64::try_from(byte_length)
+            .map_err(|_| Error::Data("artifact byte length is negative".into()))?;
+        let live = removed.is_none() && current.as_deref() == Some(revision);
+        Ok(Some((media_type, byte_length, live || retain_until > now)))
     }
 
     /// Every content revision the registry references, live or retained.

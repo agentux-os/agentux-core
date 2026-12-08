@@ -1069,6 +1069,31 @@ async fn opted_in_agent_publishes_captures_and_removes_its_artifact() {
     let (_, damaged) = d.engine.check_artifact_content().unwrap();
     assert!(damaged.is_empty(), "{damaged:?}");
 
+    // artifact.get reads it back in chunks, for its organization only.
+    let read = |organization_id: &str, sha256: &str, offset: u64, max_bytes: u64| {
+        d.engine
+            .read_artifact_chunk(&agentux_api::rpc::ReadArtifactChunk {
+                organization_id: organization_id.into(),
+                artifact_id: artifact.artifact_id.clone(),
+                sha256: sha256.into(),
+                offset,
+                max_bytes,
+            })
+    };
+    let first = read("org-a", &artifact.revision, 0, 10).unwrap();
+    let rest = read("org-a", &artifact.revision, 10, 256 * 1024).unwrap();
+    let mut assembled = agentux_api::decode_bytes(&first.data_base64).unwrap();
+    assert_eq!(assembled.len(), 10);
+    assembled.extend(agentux_api::decode_bytes(&rest.data_base64).unwrap());
+    assert_eq!(assembled, b"# Release notes\nReady for review.\n");
+    assert_eq!(rest.byte_length, assembled.len() as u64);
+    assert_eq!(rest.media_type, artifact.media_type);
+    assert!(read("org-b", &artifact.revision, 0, 10).is_err());
+    assert!(read("org-a", &"0".repeat(64), 0, 10).is_err());
+    assert!(read("org-a", &artifact.revision, 0, 0).is_err());
+    assert!(read("org-a", &artifact.revision, 0, 256 * 1024 + 1).is_err());
+    assert!(read("org-a", &artifact.revision, assembled.len() as u64, 10).is_err());
+
     d.engine
         .store()
         .write(|tx| {
@@ -1132,6 +1157,10 @@ async fn opted_in_agent_publishes_captures_and_removes_its_artifact() {
         .unwrap();
     assert!(tombstone.state.is_none());
     assert_eq!(tombstone.removed_at_sequence, Some(removed.sequence));
+    assert!(
+        read("org-a", &artifact.revision, 0, 10).is_ok(),
+        "removed content stays readable while retained"
+    );
     assert!(
         capture
             .unavailable

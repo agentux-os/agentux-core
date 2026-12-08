@@ -74,7 +74,8 @@ Protocol #20.
   artifact declaration and verified session/role attribution. The bus
   `publish_artifact` tool is the producer; its `agentId` is the Core task's
   agent.
-- [ ] Emit `artifact_available` only with the content verified by Core.
+- [x] Emit `artifact_available` only with the content verified by Core
+  (gateway mapping under the negotiated `artifact.lifecycle.v1`).
 - [ ] Keep gate/system outputs local until a protocol actor model represents
   their actual source.
 - [ ] Test the real producer through create, update, and removal; the MCP
@@ -82,8 +83,9 @@ Protocol #20.
 
 ### 4. Add authenticated remote retrieval and reconciliation
 
-- [ ] Implement Protocol #20 retrieval with authorization, bounded transfer,
-  digest verification, and no host-path exposure.
+- [x] Implement Protocol #20 retrieval with authorization, bounded transfer,
+  digest verification, and no host-path exposure (`artifact.get`, served once
+  the capability is negotiated; not offered until checkpoints exist).
 - [ ] Bind removals to tombstones and exact event sequence; retain them for the
   protocol replay/snapshot recovery window.
 - [ ] Reject incomplete checkpoint artifact state even if generic Protocol

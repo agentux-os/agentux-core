@@ -155,6 +155,45 @@ pub async fn execute(client: &mut Client, method: &str, params: &Value) -> Resul
     }
 }
 
+/// `artifact.get`: one chunk of a revision the enrolled organization may
+/// read, checked against the protocol's chunk bounds before it is sent.
+async fn artifact_chunk(
+    client: &mut Client,
+    organization_id: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    let number = |name: &str| {
+        params.get(name).and_then(Value::as_u64).ok_or((
+            INVALID_PARAMS,
+            format!("`{name}` must be a non-negative integer"),
+        ))
+    };
+    let request = rpc::ReadArtifactChunk {
+        organization_id: organization_id.into(),
+        artifact_id: param(params, "artifactId")?.into(),
+        sha256: param(params, "sha256")?.into(),
+        offset: number("offset")?,
+        max_bytes: number("maxBytes")?,
+    };
+    let chunk = client.read_artifact_chunk(&request).await.map_err(failed)?;
+    auxp::artifact::ArtifactChunk {
+        artifact_id: chunk.artifact_id.clone(),
+        sha256: chunk.sha256.clone(),
+        media_type: chunk.media_type.clone(),
+        byte_length: chunk.byte_length,
+        offset: chunk.offset,
+        data_base64: chunk.data_base64.clone(),
+    }
+    .validate(
+        &request.artifact_id,
+        &request.sha256,
+        request.offset,
+        usize::try_from(request.max_bytes).unwrap_or(usize::MAX),
+    )
+    .map_err(|e| (FAILED, e))?;
+    value(chunk)
+}
+
 /// `run.start`: the project the node has for `repository` (a registered
 /// project whose origin is that URL), or a fresh clone into ~/src.
 async fn start_run(client: &mut Client, params: &Value) -> Result<Value, Failure> {
@@ -581,6 +620,7 @@ pub async fn handle(
     client: &mut Client,
     node: &crate::NodeConfig,
     policy: &Policy,
+    accepted: &crate::Negotiated,
     pending: &Pending,
     answers: &mut Answers,
     request: &Value,
@@ -673,6 +713,25 @@ pub async fn handle(
             event: None,
             gateway_command: Some(gateway_command),
         };
+    }
+    // Protocol ADR 0020: a read of immutable content, answered only on a
+    // connection that negotiated the whole artifact lifecycle. It changes
+    // nothing, so it is neither a recorded command lifecycle nor cached.
+    if method == "artifact.get" {
+        let accepted = accepted.get();
+        let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+        if let Err(reason) = auxp::validate_with_capabilities(request, &accepted) {
+            return none(error(&id, DENIED, &reason));
+        }
+        if policy.decide(method) != Decision::Allow {
+            return none(error(&id, DENIED, REASON_DENIED_BY_POLICY));
+        }
+        return none(
+            match artifact_chunk(client, &node.organization_id, &params).await {
+                Ok(chunk) => json!({ "jsonrpc": "2.0", "id": id, "result": chunk }),
+                Err((code, message)) => error(&id, code, &message),
+            },
+        );
     }
     if let Err((code, message)) = record_lifecycle(
         client,

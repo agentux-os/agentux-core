@@ -361,9 +361,45 @@ impl State {
     }
 }
 
+/// What `artifact.lifecycle.v1` must be accepted with before a node serves
+/// `artifact.get` or sends artifact activities (Protocol ADR 0020).
+pub const ARTIFACT_LIFECYCLE: [&str; 4] = [
+    "artifact.lifecycle.v1",
+    "execution.activity.v1",
+    "node.event_replay.v1",
+    "node.snapshot_checkpoint.v1",
+];
+
+/// The capabilities Command accepted on this node's connection, shared by
+/// the event loop that negotiates them and the command loop that needs
+/// them to dispatch optional extensions such as `artifact.get`.
+#[derive(Debug, Clone, Default)]
+pub struct Negotiated(std::sync::Arc<std::sync::RwLock<Vec<String>>>);
+
+impl Negotiated {
+    pub fn new(capabilities: Vec<String>) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(capabilities)))
+    }
+
+    pub fn set(&self, capabilities: Vec<String>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = capabilities;
+    }
+
+    pub fn get(&self) -> Vec<String> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Builds AUXP messages for one node.
 pub struct Messages {
     config: NodeConfig,
+    negotiated: Option<Negotiated>,
     state: State,
     state_path: Option<PathBuf>,
     counter: u64,
@@ -389,10 +425,17 @@ impl Messages {
             .unwrap_or_default();
         Ok(Self {
             config,
+            negotiated: None,
             state,
             state_path,
             counter: 0,
         })
+    }
+
+    /// Keeps `negotiated` in step with the capabilities Command accepts.
+    pub fn share_capabilities(&mut self, negotiated: Negotiated) {
+        negotiated.set(self.state.accepted_capabilities.clone());
+        self.negotiated = Some(negotiated);
     }
 
     pub fn last_sequence(&self) -> i64 {
@@ -628,10 +671,8 @@ impl Messages {
                 event: session_event,
             } => self.activity_from_session_event(event.seq, session_id, session_event),
             EventBody::TaskChanged { task } => self.task_activity(task),
-            // Generic artifacts are persisted locally, but their lifecycle is
-            // not sent until authenticated retrieval is implemented and the
-            // matching protocol capability can be advertised safely.
-            EventBody::ArtifactAvailable { .. } | EventBody::ArtifactRemoved { .. } => None,
+            EventBody::ArtifactAvailable { artifact } => self.artifact_activity(artifact, false),
+            EventBody::ArtifactRemoved { artifact } => self.artifact_activity(artifact, true),
             _ => None,
         }
     }
@@ -777,6 +818,74 @@ impl Messages {
         Some(self.event("execution.activity", json!({ "activity": value })))
     }
 
+    /// A Core artifact change as `artifact_available` or `artifact_removed`,
+    /// only once Command accepted the whole artifact lifecycle (Protocol
+    /// ADR 0020) and only for this enrollment's organization. The reference
+    /// names the exact revision on this node, which `artifact.get` serves.
+    fn artifact_activity(
+        &mut self,
+        artifact: &agentux_api::ArtifactActivity,
+        removed: bool,
+    ) -> Option<Value> {
+        let negotiated = ARTIFACT_LIFECYCLE.iter().all(|capability| {
+            self.state
+                .accepted_capabilities
+                .iter()
+                .any(|accepted| accepted == capability)
+        });
+        if !negotiated || artifact.organization_id != self.config.organization_id {
+            return None;
+        }
+        let summary = artifact.summary.clone();
+        let kind = if removed {
+            ActivityKind::ArtifactRemoved {
+                summary,
+                artifact_id: artifact.artifact_id.clone(),
+            }
+        } else {
+            ActivityKind::ArtifactAvailable {
+                summary,
+                artifacts: vec![auxp::activity::ArtifactRef {
+                    artifact_id: artifact.artifact_id.clone(),
+                    media_type: artifact.media_type.clone(),
+                    byte_length: artifact.byte_length,
+                    sha256: artifact.revision.clone(),
+                    uri: format!(
+                        "artifact://{}/{}/{}",
+                        self.config.node_id, artifact.artifact_id, artifact.revision
+                    ),
+                }],
+            }
+        };
+        let activity = Activity {
+            schema_version: ACTIVITY_SCHEMA_VERSION.into(),
+            activity_id: artifact.activity_id.clone(),
+            mission_id: artifact.mission_id.clone(),
+            run_id: artifact.command_run_id.clone(),
+            agent_id: artifact.agent_id.clone(),
+            role_id: artifact.role_id.clone(),
+            session_id: Some(artifact.session_id.clone()),
+            task_id: None,
+            parent_task_id: None,
+            attempt: None,
+            causation_id: None,
+            delegation_id: None,
+            tool_call_id: None,
+            kind,
+        };
+        activity.validate().ok()?;
+        let value = serde_json::to_value(activity).ok()?;
+        let message = self.event("execution.activity", json!({ "activity": value }));
+        let accepted: Vec<&str> = self
+            .state
+            .accepted_capabilities
+            .iter()
+            .map(String::as_str)
+            .collect();
+        auxp::validate_with_capabilities(&message, &accepted).ok()?;
+        Some(message)
+    }
+
     fn commit_local_event(&mut self, seq: i64, outbox: &Outbox) -> Result<(), String> {
         self.state.last_local_event_sequence = seq;
         self.state.pending_outbox = outbox.queue.clone();
@@ -793,6 +902,9 @@ impl Messages {
             .into_iter()
             .filter(|capability| CAPABILITIES.contains(&capability.as_str()))
             .collect();
+        if let Some(negotiated) = &self.negotiated {
+            negotiated.set(self.state.accepted_capabilities.clone());
+        }
         self.persist()
     }
 
@@ -1123,7 +1235,9 @@ pub async fn run(
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<channel::Out>();
-    let command_task = commands.map(|options| {
+    let negotiated = Negotiated::default();
+    let command_task = commands.map(|mut options| {
+        options.accepted = negotiated.clone();
         tokio::spawn(channel::command_loop(
             config.clone(),
             socket.clone(),
@@ -1138,6 +1252,7 @@ pub async fn run(
         sink,
         state_path,
         agentux_version,
+        negotiated,
         &mut out_rx,
         &mut log,
         stop,
@@ -1156,11 +1271,13 @@ async fn run_loop(
     sink: impl Sink,
     state_path: Option<PathBuf>,
     agentux_version: &str,
+    negotiated: Negotiated,
     out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<channel::Out>,
     log: &mut impl FnMut(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let mut messages = Messages::new(config, state_path)?;
+    messages.share_capabilities(negotiated);
     let mut outbox = messages.pending_outbox();
     outbox.push(messages.hello(agentux_version));
     messages.commit_outbox(&outbox)?;
@@ -1364,6 +1481,9 @@ mod tests {
     #[test]
     fn snapshot_checkpoint_is_not_advertised_without_complete_sources() {
         assert!(!CAPABILITIES.contains(&"node.snapshot_checkpoint.v1"));
+        // Accepted capabilities are filtered to these, so the artifact
+        // lifecycle stays off until it is advertised with checkpoints.
+        assert!(!CAPABILITIES.contains(&"artifact.lifecycle.v1"));
     }
 
     #[test]
@@ -1663,6 +1783,81 @@ mod tests {
         assert_eq!(removed_message["params"]["sequence"], 3);
         assert_eq!(removed_message["params"]["alert"]["kind"], "removed");
         auxp::validate(&removed_message).unwrap();
+    }
+
+    #[test]
+    fn core_artifact_changes_are_sent_only_with_the_negotiated_lifecycle() {
+        let mut messages = Messages::new(config(), None).unwrap();
+        let artifact = |organization_id: String| agentux_api::ArtifactActivity {
+            activity_id: "artifact-a1".into(),
+            organization_id,
+            mission_id: "mission-1".into(),
+            run_id: "local-run".into(),
+            command_run_id: "command-run-1".into(),
+            agent_id: "agent-5e6f7a8b".into(),
+            role_id: "implementer".into(),
+            session_id: "session-1".into(),
+            artifact_id: "art-1".into(),
+            revision: "a".repeat(64),
+            name: "Report".into(),
+            media_type: "text/markdown".into(),
+            byte_length: 12,
+            summary: "Artifact Report is available".into(),
+        };
+        let available = |artifact| Event {
+            seq: 8,
+            at: 0,
+            run_id: Some("local-run".into()),
+            body: EventBody::ArtifactAvailable { artifact },
+        };
+        let removed = |artifact| Event {
+            seq: 9,
+            at: 0,
+            run_id: Some("local-run".into()),
+            body: EventBody::ArtifactRemoved { artifact },
+        };
+        let ours = available(artifact(messages_org()));
+        for partial in [
+            Vec::<&str>::new(),
+            vec!["execution.activity.v1"],
+            ARTIFACT_LIFECYCLE[..3].to_vec(),
+        ] {
+            messages.state.accepted_capabilities = partial.iter().map(|c| c.to_string()).collect();
+            assert!(messages.from_event(&ours).is_none(), "{partial:?}");
+        }
+
+        messages.state.accepted_capabilities =
+            ARTIFACT_LIFECYCLE.iter().map(|c| c.to_string()).collect();
+        let message = messages.from_event(&ours).unwrap();
+        assert_eq!(message["method"], "execution.activity");
+        let activity = &message["params"]["activity"];
+        assert_eq!(activity["type"], "artifact_available");
+        assert_eq!(activity["activityId"], "artifact-a1");
+        assert_eq!(activity["runId"], "command-run-1", "the run Command knows");
+        assert_eq!(activity["agentId"], "agent-5e6f7a8b");
+        assert_eq!(activity["sessionId"], "session-1");
+        let reference = &activity["artifacts"][0];
+        assert_eq!(reference["artifactId"], "art-1");
+        assert_eq!(reference["sha256"], "a".repeat(64));
+        assert_eq!(reference["byteLength"], 12);
+        assert_eq!(
+            reference["uri"],
+            format!("artifact://{}/art-1/{}", config().node_id, "a".repeat(64))
+        );
+        let parsed: Activity = serde_json::from_value(activity.clone()).unwrap();
+        parsed.validate().unwrap();
+
+        let message = messages
+            .from_event(&removed(artifact(messages_org())))
+            .unwrap();
+        assert_eq!(message["params"]["activity"]["type"], "artifact_removed");
+        assert_eq!(message["params"]["activity"]["artifactId"], "art-1");
+        assert!(
+            messages
+                .from_event(&available(artifact("another-org".into())))
+                .is_none(),
+            "another organization's artifact is not this enrollment's"
+        );
     }
 
     #[test]
