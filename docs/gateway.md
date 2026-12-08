@@ -147,6 +147,8 @@ agents:
 | `run.pause`, `run.resume` | allow | not implemented by agentuxd yet: `-32601` |
 | `run.start`, `preferences.set` | confirm | start a run on the project whose origin is `repository` (cloned into `~/src` when the node has none), with optional `agents` and `models` per role; with `missionId` and `runId` (and `definitionVersion`), the run belongs to that mission run of Command, and its `run.*` events carry `missionId`, `correlationId` (Command's run id), `definitionVersion` and `origin` (ADR 0015); replace the agent preferences |
 
+| `catalog.apply` | confirm | apply the organization's tool catalog and policies (below) |
+
 A held command answers `-32010` and sends `command.denied` (`awaiting_local_confirmation`); a refused one answers `-32011` (`denied_by_policy`). Held commands wait in `~/.local/state/agentux/gateway-pending.json`:
 
 ```sh
@@ -164,3 +166,13 @@ When a gateway process starts, before it opens the command connection, it calls 
 - Terminal states stay as they are.
 
 So the gateway is the complete producer of its organization's Command lifecycle inventory, and snapshot capture sources the `command` family from it. Rows are kept and never removed.
+
+### Organization catalogs
+
+The gateway offers `organization.catalog.v1` (protocol ADR 0021). Command sends `catalog.apply` with the organization's bundle: MCP servers, skills and instructions, node policy decisions and tool permissions, as JSON text with its SHA-256 and a per-node `applyRevision`. By default someone at the node confirms it (`aux node confirm`), as with `preferences.set`.
+
+- **Checks before anything changes:** the digest of the exact text; the bundle's organization and `catalogVersion`; the protocol's rules (skills from pinned Git only, no `catalog.apply` in its node policy); and this node's catalog rules. A revision lower than the applied one, or the same revision with another digest, is refused as `catalog_stale`; the same revision and digest answers `unchanged`. A refusal carries `error.data` `{code, applyRevision, retryable}` and leaves the previous bundle in force.
+- **Where it is kept:** `~/.local/state/agentux/organization-catalog.json` (`$XDG_STATE_HOME`), readable by the user only, replaced whole by a rename. `node.hello` reports it as `appliedCatalog`.
+- **Tools:** the organization's layer sits between the machine's and the user's catalogs. Its `locked` entries hold over the user's and the project's; a locked machine entry holds over it. Secrets stay `{secret: NAME}` references resolved on this machine.
+- **Node policy:** for each method, the stricter of `/etc/agentux/node-policy.yaml` (with its defaults) and the bundle's decision holds. Where the node's own decision is the stricter, the apply result lists it in `conflicts`. Only this node's file decides `catalog.apply` itself. If the applied bundle cannot be read, every command waits for someone at the node.
+- **Tool permissions:** the bundle's `permissions` are a floor under every project's. When both name a rule for a role and category, the stricter holds; when only one does, that one. The run's log names an organization rule as `organization permissions...`.

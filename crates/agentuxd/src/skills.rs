@@ -323,6 +323,9 @@ fn source_dir(path: &str, source: ToolSource, project: Option<&Path>) -> Result<
             }
             Ok(dir)
         }
+        ToolSource::Organization => Err(format!(
+            "{path}: an organization's skill comes from Git, never a path on this machine"
+        )),
         ToolSource::Machine | ToolSource::User => {
             if let Some(rest) = path.strip_prefix("~/") {
                 let home = std::env::var_os("HOME").ok_or("HOME is not set")?;

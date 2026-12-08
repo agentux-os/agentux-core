@@ -28,6 +28,15 @@ pub enum Access {
 }
 
 impl Access {
+    /// `allow` < `ask` < `deny`: where two rules meet, the higher one holds.
+    pub fn strictness(self) -> u8 {
+        match self {
+            Access::Allow => 0,
+            Access::Ask => 1,
+            Access::Deny => 2,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Access::Allow => "allow",
@@ -126,6 +135,38 @@ impl Permissions {
     /// project's, the role's default, the project's default, else `ask`.
     /// A category ACP did not name counts as `other`.
     pub fn decide(&self, role: &str, category: &str) -> Decided {
+        self.find(role, category).unwrap_or(Decided {
+            access: Access::Ask,
+            rule: "no permissions rule".into(),
+        })
+    }
+
+    /// [`Self::decide`] with the organization's permissions as a floor
+    /// (protocol ADR 0021): when both name a rule, the stricter one; when
+    /// only one does, that one; when neither does, `ask`.
+    pub fn decide_with_floor(
+        &self,
+        organization: Option<&Permissions>,
+        role: &str,
+        category: &str,
+    ) -> Decided {
+        let floor = organization
+            .and_then(|o| o.find(role, category))
+            .map(|d| Decided {
+                access: d.access,
+                rule: format!("organization {}", d.rule),
+            });
+        match (floor, self.find(role, category)) {
+            (Some(floor), Some(own)) if floor.access.strictness() > own.access.strictness() => {
+                floor
+            }
+            (_, Some(own)) => own,
+            (Some(floor), None) => floor,
+            (None, None) => self.decide(role, category),
+        }
+    }
+
+    fn find(&self, role: &str, category: &str) -> Option<Decided> {
         let category = if CATEGORIES.contains(&category) {
             category
         } else {
@@ -133,7 +174,7 @@ impl Permissions {
         };
         let role_rules = self.roles.get(role);
         let project = self.project();
-        let found = [
+        [
             (
                 role_rules.and_then(|r| r.get(category)),
                 format!("permissions.roles.{role}.{category}"),
@@ -146,11 +187,7 @@ impl Permissions {
             (self.default, "permissions.default".to_string()),
         ]
         .into_iter()
-        .find_map(|(access, rule)| access.map(|access| Decided { access, rule }));
-        found.unwrap_or(Decided {
-            access: Access::Ask,
-            rule: "no permissions rule".into(),
-        })
+        .find_map(|(access, rule)| access.map(|access| Decided { access, rule }))
     }
 
     /// Whether the section says anything at all.
@@ -209,6 +246,44 @@ mod tests {
         assert!(p.is_empty());
         assert_eq!(p.decide("any", "execute").access, Access::Ask);
         assert_eq!(p.decide("any", "execute").rule, "no permissions rule");
+    }
+
+    #[test]
+    fn the_organization_is_a_floor_the_project_cannot_loosen() {
+        let org = policy("default: ask\nread: allow\nroles:\n  reviewer:\n    edit: deny\n");
+        let d = |project: &str, role, category| {
+            let d = policy(project).decide_with_floor(Some(&org), role, category);
+            (d.access, d.rule)
+        };
+        assert_eq!(
+            d("edit: allow\n", "reviewer", "edit"),
+            (
+                Access::Deny,
+                "organization permissions.roles.reviewer.edit".into()
+            ),
+            "the organization's deny holds over the project's allow"
+        );
+        assert_eq!(
+            d("read: deny\n", "implementer", "read"),
+            (Access::Deny, "permissions.read".into()),
+            "the project may be stricter"
+        );
+        assert_eq!(
+            d("{}\n", "implementer", "fetch"),
+            (Access::Ask, "organization permissions.default".into()),
+            "only the organization names a rule"
+        );
+        assert_eq!(
+            d("execute: allow\n", "implementer", "execute").0,
+            Access::Ask,
+            "the organization's default is a floor too"
+        );
+        assert_eq!(
+            policy("read: allow\n")
+                .decide_with_floor(None, "r", "read")
+                .access,
+            Access::Allow
+        );
     }
 
     #[test]

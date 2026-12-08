@@ -84,7 +84,7 @@ pub struct Instruction {
     /// The harnesses it is for; every harness when unset.
     pub harnesses: Option<Vec<String>>,
     /// A user or project entry of the same name can't replace it (machine
-    /// catalog only).
+    /// and organization catalogs only).
     #[serde(default)]
     pub locked: bool,
     #[serde(skip)]
@@ -133,7 +133,7 @@ pub struct Skill {
     /// default), or nothing.
     pub fallback: Option<SkillFallback>,
     /// A user or project entry of the same name can't replace it (machine
-    /// catalog only).
+    /// and organization catalogs only).
     #[serde(default)]
     pub locked: bool,
     #[serde(skip)]
@@ -181,7 +181,7 @@ pub struct McpTool {
     pub harnesses: Option<Vec<String>>,
     /// Which layer it comes from; set when the layers are merged.
     /// A user or project entry of the same name can't replace it (machine
-    /// catalog only).
+    /// and organization catalogs only).
     #[serde(default)]
     pub locked: bool,
     #[serde(skip)]
@@ -201,6 +201,9 @@ pub enum EnvValue {
 pub enum Source {
     #[default]
     Machine,
+    /// The organization's catalog, applied by AgentUX Command
+    /// (`catalog.apply`): over the machine's, under the user's.
+    Organization,
     User,
     Project,
 }
@@ -209,9 +212,18 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Machine => "machine",
+            Source::Organization => "organization",
             Source::User => "user",
             Source::Project => "project",
         }
+    }
+}
+
+impl Source {
+    /// Whether this layer's entries may be `locked` against the layers over
+    /// it: the machine's administrator and the organization only.
+    pub fn can_lock(self) -> bool {
+        matches!(self, Source::Machine | Source::Organization)
     }
 }
 
@@ -347,7 +359,7 @@ impl RawTools {
                 }
                 None => {}
             }
-            if tool.locked && source != Source::Machine {
+            if tool.locked && !source.can_lock() {
                 push(format!("{at}.locked"), LOCKED_ONLY_IN_MACHINE);
             }
             tool.source = source;
@@ -383,7 +395,7 @@ impl RawTools {
                 }
                 None => {}
             }
-            if entry.locked && source != Source::Machine {
+            if entry.locked && !source.can_lock() {
                 push(format!("{at}.locked"), LOCKED_ONLY_IN_MACHINE);
             }
             entry.source = source;
@@ -412,7 +424,12 @@ impl RawTools {
                             "a `path` source has no `rev` or `subdir`",
                         );
                     }
-                    if path.trim().is_empty() {
+                    if source == Source::Organization {
+                        push(
+                            format!("{at}.path"),
+                            "an organization's skill comes from Git, never a path on this machine",
+                        );
+                    } else if path.trim().is_empty() {
                         push(format!("{at}.path"), "must not be empty");
                     } else if source == Source::Project && !inside_repository(path) {
                         push(
@@ -471,7 +488,7 @@ impl RawTools {
                 }
                 None => {}
             }
-            if skill.locked && source != Source::Machine {
+            if skill.locked && !source.can_lock() {
                 push(format!("{at}.locked"), LOCKED_ONLY_IN_MACHINE);
             }
             skill.source = source;
@@ -776,7 +793,7 @@ fn valid_variable(name: &str) -> bool {
 }
 
 const LOCKED_ONLY_IN_MACHINE: &str =
-    "is only allowed in the machine catalog (/etc/agentux/tools.yaml)";
+    "is only allowed in the machine catalog (/etc/agentux/tools.yaml) or the organization's";
 
 /// An Agent Skills name: 1-64 of `a-z`, `0-9` and `-`, no leading,
 /// trailing or doubled hyphen.

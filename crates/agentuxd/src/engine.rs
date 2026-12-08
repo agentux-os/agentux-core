@@ -965,12 +965,16 @@ impl Engine {
                 out
             })
             .collect();
+        let floor = organization_permissions();
         let permissions = roles
             .keys()
             .map(|role| {
                 let mut by_access: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for category in agentux_config::PERMISSION_CATEGORIES {
-                    let decided = config.permissions.decide(role, category);
+                    let decided =
+                        config
+                            .permissions
+                            .decide_with_floor(floor.as_ref(), role, category);
                     by_access
                         .entry(decided.access.as_str().to_string())
                         .or_default()
@@ -1275,7 +1279,8 @@ impl Engine {
     }
 
     /// The permission policy of the `agentux.yaml` a run started with; none
-    /// for the built-in pipeline, or a run that cannot be read.
+    /// for the built-in pipeline, or a run that cannot be read. The
+    /// organization's, a floor under it, is [`organization_permissions`].
     fn permissions_of(&self, run_id: &str) -> Permissions {
         self.inner
             .store
@@ -1302,7 +1307,10 @@ impl Engine {
         // The project's policy first (ADR 0021): a deny holds whatever the
         // machine allows; an allow needs nobody; ask goes on as before.
         let category = kind.map_or("other", ToolKind::as_str);
-        let decided = self.permissions_of(&host.run_id).decide(role, category);
+        let floor = organization_permissions();
+        let decided =
+            self.permissions_of(&host.run_id)
+                .decide_with_floor(floor.as_ref(), role, category);
         if decided.access != Access::Ask {
             let allowed = decided.access == Access::Allow;
             let logged = self.inner.store.write(|tx| {
@@ -3011,5 +3019,23 @@ async fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ))
+    }
+}
+
+/// The organization's permissions (protocol ADR 0021), a floor under every
+/// project's. An applied bundle that cannot be read asks for everything
+/// rather than let a project's rules run without the organization's.
+fn organization_permissions() -> Option<agentux_config::Permissions> {
+    match agentux_config::organization::load_default() {
+        Ok(organization) => organization.permissions,
+        Err(e) => {
+            eprintln!(
+                "agentuxd: the organization's permissions are not readable, asking for everything: {e}"
+            );
+            Some(agentux_config::Permissions {
+                default: Some(Access::Ask),
+                ..Default::default()
+            })
+        }
     }
 }

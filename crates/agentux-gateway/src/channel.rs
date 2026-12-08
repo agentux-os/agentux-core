@@ -287,7 +287,7 @@ async fn worker(
                 let _ = done.send(handled);
             }
             _ = decided.tick() => {
-                match commands::run_decided(&mut client, &pending).await {
+                match commands::run_decided(&mut client, &policy, &pending).await {
                     Ok(completions) => for (command_id, method, payload) in completions {
                         let (acknowledge, acknowledged) = oneshot::channel();
                         if out.send(Out::Event {
