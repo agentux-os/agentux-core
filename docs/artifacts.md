@@ -6,9 +6,10 @@
 
 Core owns the node's artifact registry, durable lifecycle, and content bytes for
 generic run artifacts. The AgentUX bus has an opt-in `publish_artifact` MCP
-tool for bounded text deliverables. The current typed pull-request projection
-remains a separate partial source and `artifact` stays unavailable in
-`snapshots.source_capture`.
+tool for bounded text deliverables. The typed pull-request projection is a
+separate source: it is an artifact in a checkpoint only without
+`artifact.lifecycle.v1`, whose strict profile admits only retrievable
+revisions.
 
 The publishing path is:
 
@@ -171,19 +172,19 @@ not reconciled through the captured event head, or if a source was removed
 without a final inventory/tombstone pass. Producer retirement remains in the
 registry until its tombstones have passed the replay/snapshot retention window.
 
-`artifact` remains explicitly `unavailable` in `snapshots.source_capture`
-until this registry proves a complete inventory, including owner/run binding,
-byte availability, updates, removal tombstones, replay after restart, and
-organization isolation. A database with no artifact rows is not evidence
-that the source is complete. Command-owned pull requests remain valid typed
-projections but do not make the generic producer complete.
+The `publish_artifact` bus tool is the only generic producer, and it writes
+the registry, the content and the projection in one transaction, so the
+artifact projection is sourced. At startup Core checks every live revision's
+content (Core #104). `snapshots.source_capture` reports `artifact` unavailable
+while any live revision is missing from the content store or does not match
+its digest.
 
 Implementation coverage must include bounded and oversized content, digest
 verification, duplicate publication, update and removal, orphan cleanup,
 missing/corrupt blob recovery, local-only and cross-organization rejection,
-authenticated retrieval, and same-sequence projection capture. Snapshot
-checkpoint capability remains disabled until this and every other required
-source is complete.
+authenticated retrieval, and same-sequence projection capture. The gateway
+offers the snapshot checkpoint capability together with
+`artifact.lifecycle.v1` (Core #97).
 
 See [Core #118](https://github.com/agentux-os/agentux-core/issues/118),
 [Core #104](https://github.com/agentux-os/agentux-core/issues/104),

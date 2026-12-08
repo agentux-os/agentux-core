@@ -137,8 +137,8 @@ state, event publication, and local sequence advancement must be committed
 atomically; snapshot capture must read the records and event head from the same
 SQLite read transaction.
 
-The `node.snapshot_checkpoint.v1` capability remains disabled until every
-required projection has a durable, sequence-bound source and all such sources
-share the checkpoint high-water barrier. Adding a durable alert table alone is
-not sufficient; node and harness sources must also participate at that same
-barrier.
+Alerts, node state and the harness inventory are all captured in the same
+read transaction as the event head, and the gateway sequences every event up
+to that head before it reads the checkpoint's high-water sequence (see
+[gateway.md](gateway.md#snapshot-checkpoints)). Until Core has observed a
+complete alert inventory, a checkpoint answers `snapshot_unavailable`.

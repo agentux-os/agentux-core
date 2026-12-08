@@ -21,6 +21,7 @@
 //! [`commands`] runs it against agentuxd.
 
 pub mod channel;
+pub mod checkpoint;
 pub mod commands;
 pub mod policy;
 
@@ -61,6 +62,8 @@ pub const CAPABILITIES: &[&str] = &[
     "preferences.set",
     "execution.activity.v1",
     "node.event_replay.v1",
+    "node.snapshot_checkpoint.v1",
+    "artifact.lifecycle.v1",
 ];
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const HARNESSES_EVERY: Duration = Duration::from_secs(300);
@@ -309,6 +312,9 @@ pub struct State {
     pub sessions: BTreeMap<String, SessionContext>,
     #[serde(default)]
     pub run_origins: BTreeMap<String, RunOrigin>,
+    /// Snapshot checkpoints being served, for their checkpoint ACKs.
+    #[serde(default)]
+    pub checkpoints: BTreeMap<String, checkpoint::Served>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -962,6 +968,34 @@ impl Messages {
         Ok(())
     }
 
+    fn snapshot_checkpoint_enabled(&self) -> bool {
+        ["node.event_replay.v1", "node.snapshot_checkpoint.v1"]
+            .iter()
+            .all(|needed| self.state.accepted_capabilities.iter().any(|c| c == needed))
+    }
+
+    fn artifact_lifecycle_enabled(&self) -> bool {
+        ARTIFACT_LIFECYCLE
+            .iter()
+            .all(|needed| self.state.accepted_capabilities.iter().any(|c| c == needed))
+    }
+
+    fn record_served_page(
+        &mut self,
+        checkpoint_id: &str,
+        page: &Value,
+        index: usize,
+    ) -> Result<(), String> {
+        checkpoint::record_served(
+            &mut self.state.checkpoints,
+            checkpoint_id,
+            page,
+            index,
+            jiff::Timestamp::now().as_millisecond(),
+        );
+        self.persist()
+    }
+
     fn replay_cursor(&self) -> i64 {
         self.state.last_local_event_sequence
     }
@@ -987,6 +1021,13 @@ fn activity_id(node_id: &str, local_sequence: i64) -> String {
     let prefix_limit = 128usize.saturating_sub(suffix.chars().count());
     let prefix = node_id.chars().take(prefix_limit).collect::<String>();
     format!("{prefix}{suffix}")
+}
+
+/// A captured limit in the shape of `harness.limits_changed`.
+pub(crate) fn limit_value(limit: &Value) -> Value {
+    serde_json::from_value::<HarnessLimit>(limit.clone())
+        .map(|limit| limit_json(&limit))
+        .unwrap_or_else(|_| limit.clone())
 }
 
 fn limit_json(l: &HarnessLimit) -> Value {
@@ -1367,7 +1408,25 @@ async fn run_loop(
                         break;
                     }
                 },
-                Some(out) = out_rx.recv() => handle_gateway_out(out, &mut messages, &mut outbox, log)?,
+                Some(out) = out_rx.recv() => match out {
+                    channel::Out::Snapshot { params, id, reply } => {
+                        let (response, stream_open) = serve_snapshot(
+                            &mut client,
+                            &mut events,
+                            &mut messages,
+                            &mut outbox,
+                            &params,
+                            &id,
+                        )
+                        .await;
+                        let _ = reply.send(response);
+                        if !stream_open {
+                            log("agentuxd closed the event stream; reconnecting");
+                            break;
+                        }
+                    }
+                    out => handle_gateway_out(out, &mut messages, &mut outbox, log)?,
+                },
                 _ = retry.tick() => {}
             }
             if !outbox.is_empty() {
@@ -1399,6 +1458,212 @@ async fn run_loop(
                 }
             }
         }
+    }
+}
+
+/// Applies one local event in the serial event loop: what Command sees of
+/// it is queued and the local cursor moves past it.
+fn sequence_event(
+    event: &Event,
+    messages: &mut Messages,
+    outbox: &mut Outbox,
+) -> Result<(), String> {
+    if let Some(message) = messages.from_event(event) {
+        outbox.push(message);
+    }
+    messages.commit_local_event(event.seq, outbox)
+}
+
+/// Answers one `node.snapshot` page (Protocol ADR 0016). The first request
+/// of a checkpoint captures Core's projections in one transaction, then
+/// sequences every local event up to the captured head, so the capture and
+/// `highWaterSequence` name the same boundary; the pages built from it are
+/// pinned in Core's store before the first one goes out. Later requests,
+/// also after a restart, serve the pinned pages. Returns the answer and
+/// whether the event stream is still open.
+async fn serve_snapshot(
+    client: &mut agentux_api::Client,
+    events: &mut agentux_api::Subscription,
+    messages: &mut Messages,
+    outbox: &mut Outbox,
+    params: &Value,
+    id: &Value,
+) -> (Value, bool) {
+    let checkpoint_id = params["checkpointId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if !messages.snapshot_checkpoint_enabled() {
+        return (
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "node.snapshot_checkpoint.v1 was not negotiated" } }),
+            true,
+        );
+    }
+    let request = match checkpoint::Request::parse(params) {
+        Ok(request) => request,
+        Err(error) => {
+            return (
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": error } }),
+                true,
+            );
+        }
+    };
+    let mut stream_open = true;
+    let pinned = match pinned_checkpoint(client, messages, &request).await {
+        Ok(Some(pinned)) => Ok(pinned),
+        Ok(None) if request.page_token.is_some() => Err(checkpoint::Failure::expired(
+            "the checkpoint's pages are no longer pinned; start a new checkpoint",
+        )),
+        Ok(None) => {
+            let (built, open) =
+                capture_checkpoint(client, events, messages, outbox, &request).await;
+            stream_open = open;
+            built
+        }
+        Err(failure) => Err(failure),
+    };
+    let response = pinned.and_then(|pinned| {
+        let (index, page) = pinned.page(&request)?;
+        messages
+            .record_served_page(&request.checkpoint_id, page, index)
+            .map_err(checkpoint::Failure::unavailable)?;
+        Ok(json!({ "jsonrpc": "2.0", "id": id, "result": page }))
+    });
+    (
+        response.unwrap_or_else(|failure| failure.response(id, &checkpoint_id)),
+        stream_open,
+    )
+}
+
+/// The pages pinned for a checkpoint, if it was opened already.
+async fn pinned_checkpoint(
+    client: &mut agentux_api::Client,
+    messages: &Messages,
+    request: &checkpoint::Request,
+) -> Result<Option<checkpoint::Pinned>, checkpoint::Failure> {
+    let stored = client
+        .snapshot_materialization(
+            &messages.config.organization_id,
+            &messages.config.node_id,
+            &request.checkpoint_id,
+        )
+        .await
+        .map_err(|error| {
+            checkpoint::Failure::unavailable(format!("cannot read pinned pages: {error}"))
+        })?;
+    stored
+        .map(|stored| {
+            serde_json::from_value(stored.payload).map_err(|error| {
+                checkpoint::Failure::unavailable(format!("pinned pages are unreadable: {error}"))
+            })
+        })
+        .transpose()
+}
+
+async fn capture_checkpoint(
+    client: &mut agentux_api::Client,
+    events: &mut agentux_api::Subscription,
+    messages: &mut Messages,
+    outbox: &mut Outbox,
+    request: &checkpoint::Request,
+) -> (Result<checkpoint::Pinned, checkpoint::Failure>, bool) {
+    let organization_id = messages.config.organization_id.clone();
+    let node_id = messages.config.node_id.clone();
+    let capture = match client
+        .snapshot_source_capture(&organization_id, &node_id)
+        .await
+    {
+        Ok(capture) => capture,
+        Err(error) => {
+            return (
+                Err(checkpoint::Failure::unavailable(format!(
+                    "cannot capture Core's projections: {error}"
+                ))),
+                true,
+            );
+        }
+    };
+    let Some(head) = capture.get("capturedEventHead").and_then(Value::as_i64) else {
+        return (
+            Err(checkpoint::Failure::unavailable(
+                "the capture has no event head",
+            )),
+            true,
+        );
+    };
+    // The barrier: every event up to the captured head gets its sequence
+    // before the high-water mark is read.
+    while messages.state.last_local_event_sequence < head {
+        match tokio::time::timeout(Duration::from_secs(10), events.next()).await {
+            Ok(Ok(Some(event))) => {
+                if let Err(error) = sequence_event(&event, messages, outbox) {
+                    return (Err(checkpoint::Failure::unavailable(error)), true);
+                }
+            }
+            Ok(Ok(None)) | Ok(Err(_)) => {
+                return (
+                    Err(checkpoint::Failure::unavailable(
+                        "agentuxd closed the event stream",
+                    )),
+                    false,
+                );
+            }
+            Err(_) => {
+                return (
+                    Err(checkpoint::Failure::unavailable(
+                        "the event stream did not reach the captured head",
+                    )),
+                    true,
+                );
+            }
+        }
+    }
+    let now = jiff::Timestamp::now().as_millisecond();
+    let snapshot_id = format!("snapshot-{head}-{now}");
+    let high_water = messages.last_sequence();
+    let built = checkpoint::build(
+        &capture,
+        &checkpoint::Scope {
+            organization_id: &organization_id,
+            node_id: &node_id,
+            checkpoint_id: &request.checkpoint_id,
+            snapshot_id: &snapshot_id,
+            requested_after: request.requested_after,
+            high_water,
+            page_size: request.page_size,
+            artifact_lifecycle: messages.artifact_lifecycle_enabled(),
+        },
+    );
+    let pinned = match built {
+        Ok(pinned) => pinned,
+        Err(failure) => return (Err(failure), true),
+    };
+    let payload = match serde_json::to_value(&pinned) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return (
+                Err(checkpoint::Failure::unavailable(error.to_string())),
+                true,
+            );
+        }
+    };
+    let materialization = agentux_api::rpc::SnapshotMaterialization {
+        organization_id,
+        node_id,
+        checkpoint_id: request.checkpoint_id.clone(),
+        snapshot_id,
+        captured_event_head: head,
+        created_at_ms: now,
+        expires_at_ms: now + checkpoint::RETENTION_MS,
+        high_water_sequence: high_water,
+        payload,
+    };
+    match messages
+        .materialize_and_bind_snapshot(client, materialization)
+        .await
+    {
+        Ok(_) => (Ok(pinned), true),
+        Err(error) => (Err(checkpoint::Failure::unavailable(error)), true),
     }
 }
 
@@ -1444,7 +1709,43 @@ fn handle_gateway_out(
             };
             let _ = reply.send(response);
         }
-        channel::Out::Acknowledge { through, id, reply } => {
+        channel::Out::Snapshot { params, id, reply } => {
+            // Without agentuxd there is no capture to serve.
+            let checkpoint_id = params["checkpointId"].as_str().unwrap_or_default();
+            let _ = reply.send(
+                checkpoint::Failure::unavailable("agentuxd is not reachable")
+                    .response(&id, checkpoint_id),
+            );
+        }
+        channel::Out::Acknowledge {
+            through,
+            checkpoint_id: Some(checkpoint_id),
+            id,
+            reply,
+        } => {
+            let response = if !messages.snapshot_checkpoint_enabled() {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "node.snapshot_checkpoint.v1 was not negotiated" } })
+            } else {
+                match checkpoint::check_ack(
+                    &messages.state.checkpoints,
+                    &checkpoint_id,
+                    through,
+                    messages.state.acknowledged_sequence,
+                ) {
+                    Ok(()) => {
+                        outbox.acknowledge_through(through);
+                        messages.state.checkpoints.remove(&checkpoint_id);
+                        messages.commit_acknowledgement(through, outbox)?;
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "throughSequence": through, "checkpointId": checkpoint_id } })
+                    }
+                    Err(failure) => failure.response(&id, &checkpoint_id),
+                }
+            };
+            let _ = reply.send(response);
+        }
+        channel::Out::Acknowledge {
+            through, id, reply, ..
+        } => {
             let response = if !messages.replay_enabled() {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "node.event_replay.v1 was not negotiated" } })
             } else if through > messages.last_sequence() {
@@ -1479,11 +1780,12 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_checkpoint_is_not_advertised_without_complete_sources() {
-        assert!(!CAPABILITIES.contains(&"node.snapshot_checkpoint.v1"));
-        // Accepted capabilities are filtered to these, so the artifact
-        // lifecycle stays off until it is advertised with checkpoints.
-        assert!(!CAPABILITIES.contains(&"artifact.lifecycle.v1"));
+    fn snapshot_checkpoints_and_the_artifact_lifecycle_are_advertised_together() {
+        assert!(CAPABILITIES.contains(&"node.snapshot_checkpoint.v1"));
+        assert!(CAPABILITIES.contains(&"artifact.lifecycle.v1"));
+        for needed in ARTIFACT_LIFECYCLE {
+            assert!(CAPABILITIES.contains(&needed), "{needed}");
+        }
     }
 
     #[test]

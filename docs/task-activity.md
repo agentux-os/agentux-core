@@ -118,10 +118,10 @@ events stay disabled, so Core-owned tasks are the complete task inventory.
 
 ## Implementation gate
 
-Task remains `unavailable` in `snapshots.source_capture` until Core has a
-complete durable inventory for every enabled producer, including removals,
-restart recovery, sequence-bound tombstones, and organization isolation. An
-empty database is not proof of an empty task inventory. ACP Plan snapshots
+Core-owned agent work is the only task producer, so Task is sourced. It is
+`unavailable` in `snapshots.source_capture` only while a run that was active
+when the producer was installed still has agent work without task identity
+(Core #104). ACP Plan snapshots
 remain excluded under the [plan snapshot mapping](superpowers/specs/2026-11-06-core-86-acp-plan-mapping.md).
 
 The implementation must add durable task identity, attempt/session/agent

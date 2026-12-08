@@ -39,8 +39,16 @@ pub enum Out {
         id: Value,
         reply: oneshot::Sender<Value>,
     },
+    /// `node.events.ack`; `checkpoint_id` for a `snapshot_checkpoint` ACK.
     Acknowledge {
         through: i64,
+        checkpoint_id: Option<String>,
+        id: Value,
+        reply: oneshot::Sender<Value>,
+    },
+    /// One `node.snapshot` page request.
+    Snapshot {
+        params: Value,
         id: Value,
         reply: oneshot::Sender<Value>,
     },
@@ -211,7 +219,8 @@ pub async fn command_loop(
                         let id = handled.response.get("id").cloned().unwrap_or(Value::Null);
                         let command = match command {
                             commands::GatewayCommand::Resume { after } => Out::Resume { after, id, reply },
-                            commands::GatewayCommand::Acknowledge { through } => Out::Acknowledge { through, id, reply },
+                            commands::GatewayCommand::Acknowledge { through, checkpoint_id } => Out::Acknowledge { through, checkpoint_id, id, reply },
+                            commands::GatewayCommand::Snapshot { params } => Out::Snapshot { params, id, reply },
                         };
                         let _ = out.send(command);
                         result.await.unwrap_or(handled.response)

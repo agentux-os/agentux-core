@@ -1124,10 +1124,11 @@ async fn opted_in_agent_publishes_captures_and_removes_its_artifact() {
         expected_uri
     );
     assert!(
-        capture
+        !capture
             .unavailable
             .iter()
-            .any(|source| { source.kind == agentux_store::snapshot::ProjectionKind::Artifact })
+            .any(|source| { source.kind == agentux_store::snapshot::ProjectionKind::Artifact }),
+        "artifacts with intact content are a sourced projection"
     );
 
     let server = seen.lock().unwrap().servers[0].1.clone();
@@ -1162,10 +1163,11 @@ async fn opted_in_agent_publishes_captures_and_removes_its_artifact() {
         "removed content stays readable while retained"
     );
     assert!(
-        capture
+        !capture
             .unavailable
             .iter()
-            .any(|source| { source.kind == agentux_store::snapshot::ProjectionKind::Artifact })
+            .any(|source| { source.kind == agentux_store::snapshot::ProjectionKind::Artifact }),
+        "artifacts with intact content are a sourced projection"
     );
     let _ = d.stop.send(());
 }

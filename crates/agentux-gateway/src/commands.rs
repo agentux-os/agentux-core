@@ -519,8 +519,16 @@ pub struct Handled {
 }
 
 pub enum GatewayCommand {
-    Resume { after: i64 },
-    Acknowledge { through: i64 },
+    Resume {
+        after: i64,
+    },
+    Acknowledge {
+        through: i64,
+        checkpoint_id: Option<String>,
+    },
+    Snapshot {
+        params: Value,
+    },
 }
 
 async fn record_lifecycle(
@@ -695,16 +703,42 @@ pub async fn handle(
                 ));
             }
         },
-        "node.events.ack" => match params.get("throughSequence").and_then(Value::as_i64) {
-            Some(through) if through >= 0 => Some(GatewayCommand::Acknowledge { through }),
-            _ => {
+        "node.events.ack" => {
+            let Some(through) = params
+                .get("throughSequence")
+                .and_then(Value::as_i64)
+                .filter(|through| *through >= 0)
+            else {
                 return none(error(
                     &id,
                     INVALID_PARAMS,
                     "throughSequence must be a non-negative integer",
                 ));
+            };
+            let checkpoint_id = params
+                .get("checkpointId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            match params.get("acknowledgementType").and_then(Value::as_str) {
+                Some("snapshot_checkpoint") if checkpoint_id.is_some() => {}
+                None | Some("events") if checkpoint_id.is_none() => {}
+                _ => {
+                    return none(error(
+                        &id,
+                        INVALID_PARAMS,
+                        "a checkpointId goes only, and always, with a snapshot_checkpoint ACK",
+                    ));
+                }
             }
-        },
+            Some(GatewayCommand::Acknowledge {
+                through,
+                checkpoint_id: checkpoint_id.map(str::to_string),
+            })
+        }
+        // Served by the event loop, which owns the sequence barrier.
+        "node.snapshot" => Some(GatewayCommand::Snapshot {
+            params: params.clone(),
+        }),
         _ => None,
     };
     if let Some(gateway_command) = gateway_command {
