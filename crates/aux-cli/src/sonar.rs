@@ -21,6 +21,12 @@ pub struct SonarArgs {
     /// Organization name shown in executive reports
     #[arg(long, default_value = "Target Environment")]
     pub org: String,
+    /// Optional TLS endpoint (host:port) to probe for TLS 1.3 + X25519MLKEM768
+    #[arg(long = "tls-target")]
+    pub tls_targets: Vec<String>,
+    /// Optional Trivy JSON report(s) to ingest into the audit findings
+    #[arg(long = "trivy")]
+    pub trivy: Vec<PathBuf>,
     /// Explicit path to packages/sonar-audit/cli.mjs
     #[arg(long)]
     pub cli: Option<PathBuf>,
@@ -48,7 +54,7 @@ pub fn resolve_cli_path(explicit: Option<&Path>, cwd: &Path) -> Option<PathBuf> 
 
 /// Build the argument vector passed to `node`.
 pub fn build_node_args(cli_path: &Path, args: &SonarArgs) -> Vec<String> {
-    vec![
+    let mut node_args = vec![
         cli_path.to_string_lossy().into_owned(),
         args.target.to_string_lossy().into_owned(),
         "--out".into(),
@@ -57,7 +63,16 @@ pub fn build_node_args(cli_path: &Path, args: &SonarArgs) -> Vec<String> {
         args.mode.clone(),
         "--org".into(),
         args.org.clone(),
-    ]
+    ];
+    for target in &args.tls_targets {
+        node_args.push("--tls-target".into());
+        node_args.push(target.clone());
+    }
+    for path in &args.trivy {
+        node_args.push("--trivy".into());
+        node_args.push(path.to_string_lossy().into_owned());
+    }
+    node_args
 }
 
 pub fn run(args: &SonarArgs) -> Result<(), Box<dyn Error>> {
@@ -102,6 +117,8 @@ mod tests {
             out: PathBuf::from("./out"),
             mode: "teaser".into(),
             org: "Acme Corp".into(),
+            tls_targets: vec!["example.org:443".into()],
+            trivy: vec![PathBuf::from("./trivy.json")],
             cli: None,
         };
         let built = build_node_args(Path::new("/opt/cli.mjs"), &args);
@@ -115,7 +132,11 @@ mod tests {
                 "--mode",
                 "teaser",
                 "--org",
-                "Acme Corp"
+                "Acme Corp",
+                "--tls-target",
+                "example.org:443",
+                "--trivy",
+                "./trivy.json",
             ]
         );
     }
