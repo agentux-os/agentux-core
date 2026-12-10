@@ -161,6 +161,11 @@ pub fn apply(
         )?;
         done.push(format!("joined Command at {}", join.url));
     }
+    // Everything above on disk (systemd's enable links, the node's
+    // credential) before the machine is marked provisioned: after a power
+    // loss it is provisioned and connects, or it is not and tries again
+    // (#156).
+    system.run("sync", &[], &[])?;
     Ok(done)
 }
 
@@ -199,13 +204,8 @@ impl System for Host {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                .map_err(|e| e.to_string())?;
-        }
+        agentux_gateway::write_durably(path, text.as_bytes(), mode)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(owner) = owner {
             // The user's own config directories, then the file.
             let mut dirs = Vec::new();
@@ -320,10 +320,7 @@ fn mark_done(file: &Path) -> Result {
         "source": file.to_string_lossy(),
         "at": jiff::Timestamp::now().to_string(),
     });
-    if let Some(dir) = Path::new(DONE).parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(DONE, record.to_string())?;
+    agentux_gateway::write_durably(Path::new(DONE), record.to_string().as_bytes(), 0o644)?;
     Ok(())
 }
 
@@ -397,6 +394,8 @@ mod tests {
                 "loginctl enable-linger dev",
                 "AGENTUX_NODE_TOKEN=… HOME=… runuser -u dev -- aux node enroll https://command.acme.org --node-id build-01",
                 "systemctl --user --machine dev@.host enable --now agentuxd.service agentux-gateway.service",
+                // On disk before the machine is marked provisioned.
+                "sync ",
             ]
         );
         let (policy, owner) = &system.files[Path::new("/etc/agentux/node-policy.yaml")];
