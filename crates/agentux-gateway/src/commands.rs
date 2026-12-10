@@ -3,7 +3,7 @@
 //! confirmation wait in [`Pending`] until someone at the node accepts or
 //! rejects them (`aux node confirm`, the cockpit's Settings).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::{env, fs};
@@ -729,30 +729,142 @@ fn outcome_status(outcome: &Result<Value, Failure>) -> agentux_api::rpc::Command
     }
 }
 
-/// Recent answers by commandId: a command sent again gets the same answer.
-#[derive(Default)]
+/// The answers given by commandId, so that a command sent again gets the
+/// same answer instead of running twice. Kept on disk, one file per
+/// commandId, for [`Answers::RETAIN`]: Command resends a commandId for at
+/// most 24 hours, and a gateway restart must not forget what it answered
+/// (agentux-core#161, agentux-protocol ADR 0022).
 pub struct Answers {
-    order: VecDeque<String>,
-    by_id: BTreeMap<String, Value>,
+    dir: Option<PathBuf>,
+    by_id: BTreeMap<String, (Value, jiff::Timestamp)>,
+    pruned: jiff::Timestamp,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredAnswer {
+    command_id: String,
+    /// RFC 3339, as the held commands' `receivedAt`.
+    answered_at: String,
+    answer: Value,
+}
+
+impl Default for Answers {
+    /// Answers kept in memory only (tests).
+    fn default() -> Self {
+        Self {
+            dir: None,
+            by_id: BTreeMap::new(),
+            pruned: jiff::Timestamp::now(),
+        }
+    }
 }
 
 impl Answers {
-    const MAX: usize = 1_000;
+    /// Command's resend window (24 hours) and a margin.
+    pub const RETAIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(25);
 
-    fn get(&self, id: &str) -> Option<&Value> {
-        self.by_id.get(id)
+    /// The answers kept in `dir`, without those older than [`Self::RETAIN`].
+    /// An unreadable file is skipped: it can only be one a crash cut short,
+    /// since files are replaced whole.
+    pub fn open(dir: PathBuf) -> Self {
+        let mut answers = Self {
+            dir: Some(dir),
+            ..Self::default()
+        };
+        answers.load();
+        answers
     }
 
-    fn put(&mut self, id: &str, answer: Value) {
-        if self.by_id.insert(id.to_string(), answer).is_none() {
-            self.order.push_back(id.to_string());
-            if self.order.len() > Self::MAX
-                && let Some(old) = self.order.pop_front()
-            {
-                self.by_id.remove(&old);
+    fn load(&mut self) {
+        let Some(dir) = &self.dir else { return };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let oldest = jiff::Timestamp::now() - Self::RETAIN;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let stored = fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StoredAnswer>(&b).ok());
+            let Some(stored) = stored else { continue };
+            match stored.answered_at.parse::<jiff::Timestamp>() {
+                Ok(at) if at >= oldest => {
+                    self.by_id.insert(stored.command_id, (stored.answer, at));
+                }
+                _ => {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }
+
+    fn file(dir: &Path, id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(id.as_bytes());
+        let name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        dir.join(format!("{name}.json"))
+    }
+
+    fn get(&self, id: &str) -> Option<&Value> {
+        let oldest = jiff::Timestamp::now() - Self::RETAIN;
+        self.by_id
+            .get(id)
+            .filter(|(_, at)| *at >= oldest)
+            .map(|(answer, _)| answer)
+    }
+
+    /// Records an answer, on disk before it is sent. A failed write is
+    /// returned: the caller still answers, but a resend after a restart
+    /// could then run the command again.
+    fn put(&mut self, id: &str, answer: Value) -> Result<(), String> {
+        let now = jiff::Timestamp::now();
+        self.prune(now);
+        let written = match &self.dir {
+            Some(dir) => {
+                let stored = StoredAnswer {
+                    command_id: id.to_string(),
+                    answered_at: now.to_string(),
+                    answer: answer.clone(),
+                };
+                serde_json::to_vec(&stored)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        crate::write_durably(&Self::file(dir, id), &bytes, 0o600)
+                            .map_err(|e| e.to_string())
+                    })
+            }
+            None => Ok(()),
+        };
+        self.by_id.insert(id.to_string(), (answer, now));
+        written
+    }
+
+    /// Forgets answers older than [`Self::RETAIN`], at most once an hour.
+    fn prune(&mut self, now: jiff::Timestamp) {
+        if now - self.pruned < jiff::SignedDuration::from_hours(1) {
+            return;
+        }
+        self.pruned = now;
+        let oldest = now - Self::RETAIN;
+        let dir = self.dir.clone();
+        self.by_id.retain(|id, (_, at)| {
+            let keep = *at >= oldest;
+            if !keep && let Some(dir) = &dir {
+                let _ = fs::remove_file(Self::file(dir, id));
+            }
+            keep
+        });
+    }
+}
+
+/// `gateway-answers/` beside the held commands' file: where [`Answers`]
+/// keeps what the gateway answered.
+pub fn answers_dir(pending: &Path) -> PathBuf {
+    pending.with_file_name("gateway-answers")
 }
 
 fn error(id: &Value, code: i64, message: &str) -> Value {
@@ -1012,7 +1124,9 @@ pub async fn handle(
             },
         },
     };
-    answers.put(&command_id, handled.response.clone());
+    if let Err(e) = answers.put(&command_id, handled.response.clone()) {
+        eprintln!("agentux-gateway: cannot record the answer to {command_id}: {e}");
+    }
     handled
 }
 
@@ -1154,6 +1268,47 @@ pub fn policy_path() -> &'static Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_survive_a_restart_and_expire_after_the_resend_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers_dir = answers_dir(&dir.path().join("gateway-pending.json"));
+        let mut answers = Answers::open(answers_dir.clone());
+        answers.put("c-1", json!({"result": "first"})).unwrap();
+
+        // A new process finds what the last one answered.
+        let reopened = Answers::open(answers_dir.clone());
+        assert_eq!(reopened.get("c-1"), Some(&json!({"result": "first"})));
+        assert_eq!(reopened.get("c-2"), None);
+
+        // An answer older than the resend window is forgotten, on disk too.
+        let old = StoredAnswer {
+            command_id: "c-old".into(),
+            answered_at: (jiff::Timestamp::now()
+                - Answers::RETAIN
+                - jiff::SignedDuration::from_mins(1))
+            .to_string(),
+            answer: json!({"result": "old"}),
+        };
+        let old_file = Answers::file(&answers_dir, "c-old");
+        fs::write(&old_file, serde_json::to_vec(&old).unwrap()).unwrap();
+        // A file a crash cut short is skipped, not fatal.
+        fs::write(answers_dir.join("broken.json"), b"{\"commandId\":").unwrap();
+        let reopened = Answers::open(answers_dir.clone());
+        assert_eq!(reopened.get("c-old"), None);
+        assert!(!old_file.exists());
+        assert_eq!(reopened.get("c-1"), Some(&json!({"result": "first"})));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(Answers::file(&answers_dir, "c-1"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 
     fn catalog_params(bundle: &Value, revision: u64) -> Value {
         let content = bundle.to_string();
