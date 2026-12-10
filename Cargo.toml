@@ -18,6 +18,7 @@ agentux-fake-agent = { path = "crates/agentux-fake-agent" }
 agentux-gateway = { path = "crates/agentux-gateway" }
 agentux-harness = { path = "crates/agentux-harness" }
 agentux-store = { path = "crates/agentux-store" }
+agentux-tls = { path = "crates/agentux-tls" }
 agentux-worktree = { path = "crates/agentux-worktree" }
 agentuxd = { path = "crates/agentuxd" }
 agent-client-protocol = "5"
@@ -30,7 +31,9 @@ jiff = "1"
 portable-pty = "0.9"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# TLS comes from agentux-tls (aws-lc-rs, post-quantum key exchange, the
+# system trust store), handed to reqwest and tokio-tungstenite: no ring.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
 rmcp = { version = "3.5", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = "1"
@@ -39,7 +42,9 @@ serde_json = "1"
 sigpipe = "0.1"
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
 tempfile = "3.27"
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
 tokio = "1"
 tokio-util = "0.7"
 

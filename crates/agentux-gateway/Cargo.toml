@@ -13,6 +13,7 @@ agentux-config.workspace = true
 auxp.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
+agentux-tls.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
