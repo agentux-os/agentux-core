@@ -57,7 +57,9 @@ pub enum Out {
 /// How the node takes commands.
 pub struct CommandOptions {
     pub policy: Policy,
-    /// Where held commands wait ([`crate::commands::pending_path`]).
+    /// Where held commands wait ([`crate::commands::pending_path`]). The
+    /// answers given by commandId are kept beside it
+    /// ([`crate::commands::answers_dir`]).
     pub pending: PathBuf,
     /// The capabilities Command accepted, kept current by the event loop;
     /// [`crate::run`] connects it.
@@ -95,7 +97,7 @@ pub async fn command_loop(
     out: UnboundedSender<Out>,
 ) {
     let mut pending = Pending::new(options.pending.clone());
-    let mut answers = Answers::default();
+    let mut answers = Answers::open(commands::answers_dir(&options.pending));
     let mut backoff = Duration::from_secs(5);
     let mut said_down = false;
     // Once per process, before any command runs: what an earlier process
@@ -260,7 +262,10 @@ pub async fn command_loop(
         drop(jobs);
         (pending, answers) = match worker.await {
             Ok(state) => state,
-            Err(_) => (Pending::new(options.pending.clone()), Answers::default()),
+            Err(_) => (
+                Pending::new(options.pending.clone()),
+                Answers::open(commands::answers_dir(&options.pending)),
+            ),
         };
         let _ = out.send(Out::Log(format!(
             "command connection closed ({reason}); reconnecting"
