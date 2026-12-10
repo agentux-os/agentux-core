@@ -322,6 +322,7 @@ async fn probe_http(
 ) -> Result<Probe, String> {
     let client = reqwest::Client::builder()
         .connect_timeout(timeout)
+        .use_preconfigured_tls((*agentux_tls::client_config()?).clone())
         .build()
         .map_err(|e| e.to_string())?;
     let mut session = None;

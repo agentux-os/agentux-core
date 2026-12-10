@@ -16,6 +16,13 @@ aux node leave
 
 Two Command servers in one institution therefore never share or take nodes. A node joins a server only with a token from it; there is no discovery. A static token set on the server (`AGENTUX_COMMAND_NODE_TOKENS`) still works with `--organization`, without pinning.
 
+## TLS
+
+Command is reached over `https` (plain `http` only on this machine). Every connection the node makes, to Command and for MCP probes, uses one TLS configuration (`agentux-tls`):
+
+- **Post-quantum key exchange.** The hybrid X25519MLKEM768 is offered first, so traffic recorded today cannot be decrypted later with a quantum computer. A server without it gets X25519 or a NIST curve. For Command, put it behind a TLS terminator that supports X25519MLKEM768 (OpenSSL 3.5 or later, rustls with `aws-lc-rs`, Go 1.24 or later).
+- **The system's trust store.** The node trusts the certificate authorities of the system, not a list built into the binary. A Command served with an organization's own CA is trusted once that CA is added to the system (on AgentUX OS: copy it to `/etc/pki/ca-trust/source/anchors/` and run `update-ca-trust`). `SSL_CERT_FILE` and `SSL_CERT_DIR` work as with other tools.
+
 ## What it sends (read-only phase)
 
 | Message | When |

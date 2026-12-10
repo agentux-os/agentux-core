@@ -145,7 +145,21 @@ pub async fn command_loop(
                 return;
             }
         };
-        let ws = match tokio_tungstenite::connect_async(request).await {
+        let tls = match agentux_tls::client_config() {
+            Ok(config) => tokio_tungstenite::Connector::Rustls(config),
+            Err(e) => {
+                let _ = out.send(Out::Log(format!("no TLS for commands: {e}")));
+                return;
+            }
+        };
+        let ws = match tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(tls),
+        )
+        .await
+        {
             Ok((ws, response)) => {
                 let named = response
                     .headers()

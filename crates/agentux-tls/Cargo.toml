@@ -1,0 +1,20 @@
+[package]
+name = "agentux-tls"
+description = "The TLS client configuration every AgentUX connection uses: post-quantum key exchange and the system's trust store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustls.workspace = true
+rustls-native-certs.workspace = true
+
+[dev-dependencies]
+rcgen = "0.14"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+
+[lints]
+workspace = true

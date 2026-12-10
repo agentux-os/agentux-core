@@ -113,6 +113,7 @@ pub async fn enroll(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent(concat!("agentux-gateway/", env!("CARGO_PKG_VERSION")))
+        .use_preconfigured_tls((*agentux_tls::client_config()?).clone())
         .build()
         .map_err(|e| e.to_string())?;
     let instance: auxp::enrollment::Instance = client
@@ -1136,6 +1137,7 @@ impl Http {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent(concat!("agentux-gateway/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*agentux_tls::client_config()?).clone())
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
