@@ -30,6 +30,21 @@ pub struct SonarArgs {
     /// Explicit path to packages/sonar-audit/cli.mjs
     #[arg(long)]
     pub cli: Option<PathBuf>,
+    /// Organization ID used for unlock tokens and billing links
+    #[arg(long)]
+    pub org_id: Option<String>,
+    /// Run ID used for unlock tokens and billing links
+    #[arg(long)]
+    pub run_id: Option<String>,
+    /// Billing bridge base URL embedded into teaser payment forms
+    #[arg(long)]
+    pub billing_url: Option<String>,
+    /// Ed25519 unlock token (JWT) to unlock full report and CBOM locally
+    #[arg(long)]
+    pub unlock_token: Option<String>,
+    /// Require a valid unlock token before writing report-full.html and cbom.json
+    #[arg(long)]
+    pub require_unlock: bool,
 }
 
 /// Resolve `packages/sonar-audit/cli.mjs` from explicit flag, env, workspace, or system install.
@@ -71,6 +86,25 @@ pub fn build_node_args(cli_path: &Path, args: &SonarArgs) -> Vec<String> {
     for path in &args.trivy {
         node_args.push("--trivy".into());
         node_args.push(path.to_string_lossy().into_owned());
+    }
+    if let Some(org_id) = &args.org_id {
+        node_args.push("--org-id".into());
+        node_args.push(org_id.clone());
+    }
+    if let Some(run_id) = &args.run_id {
+        node_args.push("--run-id".into());
+        node_args.push(run_id.clone());
+    }
+    if let Some(billing_url) = &args.billing_url {
+        node_args.push("--billing-url".into());
+        node_args.push(billing_url.clone());
+    }
+    if let Some(unlock_token) = &args.unlock_token {
+        node_args.push("--unlock-token".into());
+        node_args.push(unlock_token.clone());
+    }
+    if args.require_unlock {
+        node_args.push("--require-unlock".into());
     }
     node_args
 }
@@ -120,6 +154,11 @@ mod tests {
             tls_targets: vec!["example.org:443".into()],
             trivy: vec![PathBuf::from("./trivy.json")],
             cli: None,
+            org_id: Some("acme".into()),
+            run_id: Some("run-1".into()),
+            billing_url: Some("https://billing.example.invalid".into()),
+            unlock_token: Some("jwt-token".into()),
+            require_unlock: true,
         };
         let built = build_node_args(Path::new("/opt/cli.mjs"), &args);
         assert_eq!(
@@ -137,6 +176,15 @@ mod tests {
                 "example.org:443",
                 "--trivy",
                 "./trivy.json",
+                "--org-id",
+                "acme",
+                "--run-id",
+                "run-1",
+                "--billing-url",
+                "https://billing.example.invalid",
+                "--unlock-token",
+                "jwt-token",
+                "--require-unlock",
             ]
         );
     }
