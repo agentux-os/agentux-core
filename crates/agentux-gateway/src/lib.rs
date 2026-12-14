@@ -633,10 +633,10 @@ impl Messages {
     }
 
     pub fn hello(&mut self, agentux_version: &str) -> Value {
+        // Offered whether or not the node holds Command's keys yet: a node
+        // without them receives them by `node.keys`, which needs it.
         let mut capabilities = CAPABILITIES.to_vec();
-        if self.config.trust.is_some() {
-            capabilities.push(auxp::signature::CAPABILITY);
-        }
+        capabilities.push(auxp::signature::CAPABILITY);
         let mut params = json!({
             "capabilities": capabilities,
             "agentuxVersion": agentux_version,

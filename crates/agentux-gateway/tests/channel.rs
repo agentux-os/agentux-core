@@ -86,6 +86,7 @@ async fn commands_are_answered_in_order_and_a_close_is_explained() {
             policy: Policy::default(),
             pending: dir.path().join("pending.json"),
             accepted: Default::default(),
+            config_path: None,
         },
         out,
     ));
@@ -208,6 +209,7 @@ async fn a_new_gateway_interrupts_what_the_last_one_left_executing_before_taking
             policy: Policy::default(),
             pending: dir.path().join("pending.json"),
             accepted: Default::default(),
+            config_path: None,
         },
         out,
     ));
