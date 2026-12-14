@@ -64,6 +64,10 @@ pub struct CommandOptions {
     /// The capabilities Command accepted, kept current by the event loop;
     /// [`crate::run`] connects it.
     pub accepted: crate::Negotiated,
+    /// `node.json`, where the keys a `node.keys` command carries are kept
+    /// ([`crate::config_path`]). Without it they last until the process
+    /// ends.
+    pub config_path: Option<PathBuf>,
 }
 
 /// `wss://command/v1/protocol/connect?nodeId=...` from the config's URL.
@@ -91,7 +95,7 @@ pub fn connect_url(config: &NodeConfig) -> String {
 
 /// Keeps the command connection up until the task is dropped.
 pub async fn command_loop(
-    config: NodeConfig,
+    mut config: NodeConfig,
     socket: PathBuf,
     options: CommandOptions,
     out: UnboundedSender<Out>,
@@ -202,6 +206,7 @@ pub async fn command_loop(
         let worker = tokio::spawn(worker(
             client,
             config.clone(),
+            options.config_path.clone(),
             options.policy.clone(),
             options.accepted.clone(),
             pending,
@@ -234,12 +239,19 @@ pub async fn command_loop(
                         let (reply, result) = oneshot::channel();
                         let id = handled.response.get("id").cloned().unwrap_or(Value::Null);
                         let command = match command {
-                            commands::GatewayCommand::Resume { after } => Out::Resume { after, id, reply },
-                            commands::GatewayCommand::Acknowledge { through, checkpoint_id } => Out::Acknowledge { through, checkpoint_id, id, reply },
-                            commands::GatewayCommand::Snapshot { params } => Out::Snapshot { params, id, reply },
+                            commands::GatewayCommand::Resume { after } => Some(Out::Resume { after, id, reply }),
+                            commands::GatewayCommand::Acknowledge { through, checkpoint_id } => Some(Out::Acknowledge { through, checkpoint_id, id, reply }),
+                            commands::GatewayCommand::Snapshot { params } => Some(Out::Snapshot { params, id, reply }),
+                            // The worker keeps the keys itself.
+                            commands::GatewayCommand::Keys { .. } => None,
                         };
-                        let _ = out.send(command);
-                        result.await.unwrap_or(handled.response)
+                        match command {
+                            Some(command) => {
+                                let _ = out.send(command);
+                                result.await.unwrap_or(handled.response)
+                            }
+                            None => handled.response,
+                        }
                     } else {
                         handled.response
                     };
@@ -260,11 +272,12 @@ pub async fn command_loop(
         // the connection ended is lost, and Command's resend of the same
         // commandId gets it from `answers`.
         drop(jobs);
-        (pending, answers) = match worker.await {
+        (pending, answers, config) = match worker.await {
             Ok(state) => state,
             Err(_) => (
                 Pending::new(options.pending.clone()),
                 Answers::open(commands::answers_dir(&options.pending)),
+                config,
             ),
         };
         let _ = out.send(Out::Log(format!(
@@ -279,7 +292,8 @@ pub async fn command_loop(
 #[allow(clippy::too_many_arguments)]
 async fn worker(
     mut client: agentux_api::Client,
-    config: NodeConfig,
+    mut config: NodeConfig,
+    config_path: Option<PathBuf>,
     policy: Policy,
     accepted: crate::Negotiated,
     pending: Pending,
@@ -287,13 +301,13 @@ async fn worker(
     mut jobs: UnboundedReceiver<Value>,
     done: UnboundedSender<commands::Handled>,
     out: UnboundedSender<Out>,
-) -> (Pending, Answers) {
+) -> (Pending, Answers, NodeConfig) {
     let mut decided = tokio::time::interval(Duration::from_secs(3));
     loop {
         tokio::select! {
             job = jobs.recv() => {
                 let Some(request) = job else { break };
-                let handled = commands::handle(
+                let mut handled = commands::handle(
                     &mut client,
                     &config,
                     &policy,
@@ -303,6 +317,12 @@ async fn worker(
                     &request,
                 )
                 .await;
+                if let Some(commands::GatewayCommand::Keys { trust }) = handled
+                    .gateway_command
+                    .take_if(|command| matches!(command, commands::GatewayCommand::Keys { .. }))
+                {
+                    handled.response = keep_keys(&mut config, trust, config_path.as_deref(), &handled.response, &out);
+                }
                 let _ = done.send(handled);
             }
             _ = decided.tick() => {
@@ -331,7 +351,48 @@ async fn worker(
             }
         }
     }
-    (pending, answers)
+    (pending, answers, config)
+}
+
+/// Keeps the keys of a `node.keys` command: in `node.json` first, then for
+/// the commands that follow. The answer says which trust anchor is in use.
+fn keep_keys(
+    config: &mut NodeConfig,
+    trust: crate::Trust,
+    path: Option<&std::path::Path>,
+    response: &Value,
+    out: &UnboundedSender<Out>,
+) -> Value {
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
+    let anchor = match trust.material.anchor() {
+        Ok(anchor) => anchor,
+        Err(e) => {
+            return serde_json::json!({ "jsonrpc": "2.0", "id": id,
+                "error": { "code": commands::INVALID_PARAMS, "message": format!("node.keys: {e}") } });
+        }
+    };
+    let mut updated = config.clone();
+    updated.trust = Some(trust);
+    if let Some(path) = path
+        && let Err(e) = crate::save_config(path, &updated)
+    {
+        return serde_json::json!({ "jsonrpc": "2.0", "id": id,
+            "error": { "code": commands::FAILED, "message": format!("cannot keep Command's keys: {e}") } });
+    }
+    let confirmed = updated.trust.as_ref().is_some_and(|t| t.confirmed);
+    if config.trust.as_ref().map(|t| &t.material) != updated.trust.as_ref().map(|t| &t.material) {
+        let _ = out.send(Out::Log(format!(
+            "Command's keys are now trust anchor {anchor}{}",
+            if confirmed {
+                ""
+            } else {
+                " (unconfirmed: check it with `aux node trust`)"
+            }
+        )));
+    }
+    *config = updated;
+    serde_json::json!({ "jsonrpc": "2.0", "id": id,
+        "result": { "trustAnchor": anchor, "confirmed": confirmed } })
 }
 
 #[cfg(test)]

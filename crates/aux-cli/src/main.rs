@@ -630,6 +630,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                 )?,
                 pending: agentux_gateway::commands::pending_path().ok_or("HOME is not set")?,
                 accepted: Default::default(),
+                config_path: Some(config_path.clone()),
             };
             eprintln!(
                 "agentux-gateway: reporting {} to {}",

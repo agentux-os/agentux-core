@@ -666,6 +666,54 @@ pub enum GatewayCommand {
     Snapshot {
         params: Value,
     },
+    /// `node.keys` (agentux-protocol ADR 0022): the trust material to keep
+    /// from now on, which the connection's worker saves in `node.json`.
+    Keys {
+        trust: crate::Trust,
+    },
+}
+
+/// The trust material a `node.keys` command carries, as the node keeps it.
+/// A node that holds keys has verified the command with them already, and
+/// keeps its confirmation. A node without keys takes it on first use,
+/// unconfirmed, and only if the command is signed by one of the keys it
+/// carries.
+fn keys_from(
+    node: &crate::NodeConfig,
+    request: &Value,
+    params: &Value,
+) -> Result<crate::Trust, String> {
+    let material: auxp::signature::TrustMaterial = serde_json::from_value(json!({
+        "caCertificates": params.get("caCertificates"),
+        "commandKeys": params.get("commandKeys"),
+    }))
+    .map_err(|e| format!("node.keys: {e}"))?;
+    material.check().map_err(|e| format!("node.keys: {e}"))?;
+    if material.command_keys.is_empty() {
+        return Err("node.keys carries no command-signing key".into());
+    }
+    let confirmed = match &node.trust {
+        Some(trust) => trust.confirmed,
+        None => {
+            auxp::signature::verify_command(
+                request,
+                &material.command_keys,
+                &auxp::signature::Target {
+                    organization_id: &node.organization_id,
+                    node_id: &node.node_id,
+                    command_instance_id: node.command_instance_id.as_deref(),
+                },
+                jiff_auxp::Timestamp::now(),
+                auxp::signature::DEFAULT_SKEW,
+            )
+            .map_err(|e| format!("node.keys is not signed by the keys it carries: {e}"))?;
+            false
+        }
+    };
+    Ok(crate::Trust {
+        material,
+        confirmed,
+    })
 }
 
 async fn record_lifecycle(
@@ -1039,6 +1087,10 @@ pub async fn handle(
         "node.snapshot" => Some(GatewayCommand::Snapshot {
             params: params.clone(),
         }),
+        "node.keys" => match keys_from(node, request, &params) {
+            Ok(trust) => Some(GatewayCommand::Keys { trust }),
+            Err(why) => return none(error(&id, INVALID_PARAMS, &why)),
+        },
         _ => None,
     };
     if let Some(gateway_command) = gateway_command {
