@@ -35,6 +35,17 @@ Command is reached over `https` (plain `http` only on this machine). Every conne
 - **Post-quantum key exchange.** The hybrid X25519MLKEM768 is offered first, so traffic recorded today cannot be decrypted later with a quantum computer. A server without it gets X25519 or a NIST curve. For Command, put it behind a TLS terminator that supports X25519MLKEM768 (OpenSSL 3.5 or later, rustls with `aws-lc-rs`, Go 1.24 or later).
 - **The system's trust store.** The node trusts the certificate authorities of the system, not a list built into the binary. A Command served with an organization's own CA is trusted once that CA is added to the system (on AgentUX OS: copy it to `/etc/pki/ca-trust/source/anchors/` and run `update-ca-trust`). `SSL_CERT_FILE` and `SSL_CERT_DIR` work as with other tools.
 
+## Node certificate
+
+A Command with a node CA ([agentux ADR 0031](https://github.com/agentux-os/agentux/blob/main/docs/adr/0031-node-identity-with-mtls.md), [agentux-protocol ADR 0023](https://github.com/agentux-os/agentux-protocol/blob/main/docs/adr/0023-node-certificates.md)) gives each node a TLS client certificate, and the node proves who it is in the handshake:
+
+- **At enrollment** the node makes its own Ed25519 key, which never leaves it, and sends a certificate request with the token. Command answers with a certificate whose only name is `agentux://<instance>/<organization>/<node>`, valid for 30 days. The node checks that it names this node and is for its key, and keeps both in `node.json` (mode 0600), so the key and its certificate are always replaced together.
+- **On every connection** to a Command that asks for one, the node presents it: to `/v1/protocol/messages` and to the command connection.
+- **Renewal.** The node offers `node.certificates.v1` in its hello. When Command accepts it and a third of the certificate's life is left, or the node has none yet (enrolled before, or with a Command that had no CA then), the gateway makes a new key and request, writes them to `node.json` as `pendingCertificate` *before* sending them, and sends `node.certificate.renew`. A lost answer is asked for again with the same request, and Command returns the same certificate. With the answer, the new key and certificate replace the old ones together and the next requests present it.
+- A Command without a node CA ignores the request, and the node keeps using its credential.
+
+`aux node status` shows the certificate and until when it is valid. The node still sends its credential with every request; Command will refuse it from nodes that must use a certificate in a later release.
+
 ## What it sends (read-only phase)
 
 | Message | When |

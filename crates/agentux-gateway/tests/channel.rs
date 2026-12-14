@@ -80,6 +80,7 @@ async fn commands_are_answered_in_order_and_a_close_is_explained() {
             token: "t".into(),
             command_instance_id: None,
             trust: None,
+            ..Default::default()
         },
         socket,
         CommandOptions {
@@ -203,6 +204,7 @@ async fn a_new_gateway_interrupts_what_the_last_one_left_executing_before_taking
             token: "t".into(),
             command_instance_id: None,
             trust: None,
+            ..Default::default()
         },
         socket,
         CommandOptions {

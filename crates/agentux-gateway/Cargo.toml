@@ -16,6 +16,11 @@ jiff.workspace = true
 # The jiff auxp's signature API takes (agentux-protocol ADR 0022).
 jiff_auxp = { package = "jiff", version = "0.2" }
 agentux-tls.workspace = true
+base64.workspace = true
+x509-parser = "0.18"
+# The node key and its certificate requests (agentux ADR 0031).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+rustls.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

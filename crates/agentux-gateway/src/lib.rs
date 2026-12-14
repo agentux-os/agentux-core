@@ -20,6 +20,7 @@
 //! ([`channel`]); the node's [`policy`] runs, holds or refuses each, and
 //! [`commands`] runs it against agentuxd.
 
+pub mod certificate;
 pub mod channel;
 pub mod checkpoint;
 pub mod commands;
@@ -73,7 +74,7 @@ const OUTBOX_MAX: usize = 5_000;
 
 /// How this node reaches Command: `~/.config/agentux/node.json`, written by
 /// `aux node enroll`, readable by the user only (it holds the node token).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeConfig {
     /// `https://command.example.org` (plain http only to this machine).
@@ -92,6 +93,39 @@ pub struct NodeConfig {
     /// `command.signatures.v1` and verifies every command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<Trust>,
+    /// The node's TLS client certificate and its key (agentux ADR 0031):
+    /// with it, the node proves who it is in the handshake. Kept here, so
+    /// that the key and its certificate are always replaced together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<NodeCertificate>,
+    /// A renewal sent and not answered yet: its new key and request, written
+    /// before they are sent, so a lost answer is asked for again with the
+    /// same request (agentux-protocol ADR 0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_certificate: Option<PendingCertificate>,
+}
+
+/// A node certificate and its key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeCertificate {
+    /// DER, base64url without padding.
+    pub certificate: String,
+    /// The key's PKCS#8, base64url without padding.
+    pub key: String,
+    /// RFC 3339.
+    pub not_before: String,
+    pub not_after: String,
+}
+
+/// A key and the certificate request for it, waiting for their certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCertificate {
+    /// PKCS#8, base64url without padding.
+    pub key: String,
+    /// The request, DER base64url: `certificateRequest`.
+    pub request: String,
 }
 
 /// The trust material a node holds, and whether it is confirmed: checked
@@ -140,6 +174,7 @@ pub async fn enroll(
         token: "-".into(),
         command_instance_id: None,
         trust: None,
+        ..Default::default()
     };
     probe.validate()?;
     let wanted = token_instance(token).ok_or("this is not an AgentUX Command enrollment token")?;
@@ -166,12 +201,16 @@ pub async fn enroll(
             "{url} is Command server {actual}, but the token was issued by {wanted}: ask for a token from this server, or use that server's address"
         ));
     }
+    // A key of its own, made here, and a request for its certificate
+    // (agentux ADR 0031). A Command without a node CA ignores it.
+    let pending = certificate::new_key()?;
     let response = client
         .post(format!("{url}/v1/enroll"))
         .json(&auxp::enrollment::Redemption {
             token: token.trim().to_string(),
             node_name: node_name.map(str::to_string),
             hostname: Some(hostname.to_string()),
+            certificate_request: Some(pending.request.clone()),
         })
         .send()
         .await
@@ -195,14 +234,21 @@ pub async fn enroll(
     if enrolled.instance_id != wanted {
         return Err("Command answered for another instance".into());
     }
-    let config = NodeConfig {
+    let mut config = NodeConfig {
         command_url: url,
         organization_id: enrolled.organization_id,
         node_id: enrolled.node_id,
         token: enrolled.node_secret,
         command_instance_id: Some(enrolled.instance_id),
         trust,
+        ..Default::default()
     };
+    // A certificate that does not check out is left: the node renews with
+    // its credential once connected.
+    config.certificate = enrolled
+        .certificate
+        .as_deref()
+        .and_then(|issued| certificate::take(&config, &pending, issued).ok());
     config.validate()?;
     Ok((config, !enrolled.approved))
 }
@@ -332,6 +378,22 @@ pub fn save_config(path: &Path, config: &NodeConfig) -> Result<(), String> {
     // so it must survive a power loss right after (#156).
     write_durably(path, text.as_bytes(), 0o600)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Changes `node.json` at `path` with `change`, from what is on disk: the
+/// command connection (Command's keys) and the gateway (the certificate)
+/// each change their own part, and neither undoes the other's. Returns the
+/// config as saved.
+pub fn update_config(
+    path: &Path,
+    change: impl FnOnce(&mut NodeConfig),
+) -> Result<NodeConfig, String> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = load_config(path)?.ok_or_else(|| format!("{} is gone", path.display()))?;
+    change(&mut config);
+    save_config(path, &config)?;
+    Ok(config)
 }
 
 /// Replaces `path` with `bytes` so that, after a crash or power loss, it is
@@ -637,6 +699,9 @@ impl Messages {
         // without them receives them by `node.keys`, which needs it.
         let mut capabilities = CAPABILITIES.to_vec();
         capabilities.push(auxp::signature::CAPABILITY);
+        // A node can hold a key and present a certificate (agentux ADR
+        // 0031): Command accepts it when it has a node CA.
+        capabilities.push(auxp::certificate::CAPABILITY);
         let mut params = json!({
             "capabilities": capabilities,
             "agentuxVersion": agentux_version,
@@ -988,7 +1053,10 @@ impl Messages {
     fn accept_capabilities(&mut self, capabilities: Vec<String>) -> Result<(), String> {
         self.state.accepted_capabilities = capabilities
             .into_iter()
-            .filter(|capability| CAPABILITIES.contains(&capability.as_str()))
+            .filter(|capability| {
+                CAPABILITIES.contains(&capability.as_str())
+                    || capability == auxp::certificate::CAPABILITY
+            })
             .collect();
         if let Some(negotiated) = &self.negotiated {
             negotiated.set(self.state.accepted_capabilities.clone());
@@ -1180,11 +1248,16 @@ pub trait Sink {
         &self,
         message: &Value,
     ) -> impl std::future::Future<Output = Result<Option<Value>, String>> + Send;
+
+    /// Presents `config`'s certificate from now on (after a renewal).
+    fn reload(&self, _config: &NodeConfig) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// POSTs to Command's `/v1/protocol/messages` with the node token.
 pub struct Http {
-    client: reqwest::Client,
+    client: std::sync::RwLock<reqwest::Client>,
     url: String,
     token: String,
     pinned: Option<String>,
@@ -1192,25 +1265,39 @@ pub struct Http {
 
 impl Http {
     pub fn new(config: &NodeConfig) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent(concat!("agentux-gateway/", env!("CARGO_PKG_VERSION")))
-            .use_preconfigured_tls((*agentux_tls::client_config()?).clone())
-            .build()
-            .map_err(|e| e.to_string())?;
         Ok(Self {
-            client,
+            client: std::sync::RwLock::new(Self::client(config)?),
             url: config.endpoint(),
             token: config.token.clone(),
             pinned: config.command_instance_id.clone(),
         })
     }
+
+    /// A client presenting the node's certificate, when it has one.
+    fn client(config: &NodeConfig) -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("agentux-gateway/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*certificate::tls_config(config)?).clone())
+            .build()
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl Sink for Http {
+    fn reload(&self, config: &NodeConfig) -> Result<(), String> {
+        let client = Self::client(config)?;
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        Ok(())
+    }
+
     async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
-        let response = self
+        let client = self
             .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let response = client
             .post(&self.url)
             .bearer_auth(&self.token)
             .json(message)
@@ -1345,6 +1432,92 @@ impl Outbox {
     }
 }
 
+/// Gets the node a certificate, or a new one, when Command accepted
+/// `node.certificates.v1` and one is due (agentux ADR 0031): the new key
+/// and request are written to `node.json` before they are sent, and sent
+/// again until a certificate for them comes back; then the key and the
+/// certificate replace the old ones together, and `sink` presents it.
+async fn renew_if_due(
+    config: &mut NodeConfig,
+    path: &Path,
+    sink: &impl Sink,
+    messages: &Messages,
+    log: &mut impl FnMut(&str),
+) {
+    if !messages
+        .state
+        .accepted_capabilities
+        .iter()
+        .any(|c| c == auxp::certificate::CAPABILITY)
+    {
+        return;
+    }
+    let due = config.pending_certificate.is_some()
+        || config
+            .certificate
+            .as_ref()
+            .is_none_or(|held| certificate::renewal_due(held, jiff_auxp::Timestamp::now()));
+    if !due {
+        return;
+    }
+    let pending = match config.pending_certificate.clone() {
+        Some(pending) => pending,
+        None => {
+            let pending = match certificate::new_key() {
+                Ok(pending) => pending,
+                Err(e) => return log(&format!("cannot renew the node certificate: {e}")),
+            };
+            match update_config(path, |saved| {
+                saved.pending_certificate = Some(pending.clone())
+            }) {
+                Ok(saved) => *config = saved,
+                Err(e) => return log(&format!("cannot keep the new node key: {e}")),
+            }
+            pending
+        }
+    };
+    let answer = match sink
+        .send(&certificate::renew_message(config, &pending))
+        .await
+    {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return,
+        Err(e) => return log(&format!("cannot renew the node certificate: {e}")),
+    };
+    if let Some(issued) = answer["result"]["certificate"].as_str() {
+        let held = match certificate::take(config, &pending, issued) {
+            Ok(held) => held,
+            Err(e) => return log(&format!("refused the renewed node certificate: {e}")),
+        };
+        let not_after = held.not_after.clone();
+        match update_config(path, |saved| {
+            saved.certificate = Some(held);
+            saved.pending_certificate = None;
+        }) {
+            Ok(saved) => *config = saved,
+            Err(e) => return log(&format!("cannot keep the node certificate: {e}")),
+        }
+        if let Err(e) = sink.reload(config) {
+            log(&format!("cannot present the node certificate: {e}"));
+        }
+        log(&format!(
+            "node certificate renewed, valid until {not_after}"
+        ));
+        return;
+    }
+    let reason = answer["error"]["data"]["reason"].as_str().unwrap_or("");
+    log(&format!(
+        "Command refused to renew the node certificate: {}",
+        answer["error"]["message"].as_str().unwrap_or(reason)
+    ));
+    // A request Command can not use is not sent again.
+    if reason == auxp::certificate::REASON_REQUEST_INVALID
+        && let Ok(saved) = update_config(path, |saved| saved.pending_certificate = None)
+    {
+        *config = saved;
+    }
+}
+
 /// Runs the gateway until `agentuxd` goes away for good or `stop` fires.
 /// Reconnects to `agentuxd` and retries Command with backoff.
 #[allow(clippy::too_many_arguments)]
@@ -1360,6 +1533,9 @@ pub async fn run(
 ) -> Result<(), String> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<channel::Out>();
     let negotiated = Negotiated::default();
+    let config_path = commands
+        .as_ref()
+        .and_then(|options| options.config_path.clone());
     let command_task = commands.map(|mut options| {
         options.accepted = negotiated.clone();
         tokio::spawn(channel::command_loop(
@@ -1372,6 +1548,7 @@ pub async fn run(
     drop(out_tx);
     let result = run_loop(
         config,
+        config_path,
         socket,
         sink,
         state_path,
@@ -1391,6 +1568,7 @@ pub async fn run(
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     config: NodeConfig,
+    config_path: Option<PathBuf>,
     socket: PathBuf,
     sink: impl Sink,
     state_path: Option<PathBuf>,
@@ -1400,6 +1578,7 @@ async fn run_loop(
     log: &mut impl FnMut(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    let mut identity = config.clone();
     let mut messages = Messages::new(config, state_path)?;
     messages.share_capabilities(negotiated);
     let mut outbox = messages.pending_outbox();
@@ -1409,6 +1588,9 @@ async fn run_loop(
         messages.accept_capabilities(capabilities)?;
     }
     messages.commit_outbox(&outbox)?;
+    if let Some(path) = &config_path {
+        renew_if_due(&mut identity, path, &sink, &messages, log).await;
+    }
     tokio::pin!(stop);
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT_EVERY);
@@ -1463,6 +1645,9 @@ async fn run_loop(
                     return Ok(());
                 }
                 _ = heartbeat.tick() => {
+                    if let Some(path) = &config_path {
+                        renew_if_due(&mut identity, path, &sink, &messages, log).await;
+                    }
                     let runs = client.list_runs().await.unwrap_or_default();
                     let active = runs.iter().filter(|r| !r.status.is_terminal()).count();
                     let waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
@@ -2032,6 +2217,7 @@ mod tests {
             node_secret: auxp::enrollment::credential(&"b".repeat(64)),
             approved: true,
             trust,
+            ..Default::default()
         };
         let v2 = auxp::enrollment::token_v2(instance, &anchor, &secret);
         let v1 = auxp::enrollment::token(instance, &secret);
@@ -2060,6 +2246,7 @@ mod tests {
             token: "secret".into(),
             command_instance_id: Some("cmd-0123456789abcdef".into()),
             trust: None,
+            ..Default::default()
         }
     }
 
@@ -2703,6 +2890,73 @@ mod tests {
     }
 
     struct Failing;
+    /// Command answering renewals: the first answer is lost, then each
+    /// request gets a certificate for this node.
+    struct Renewing {
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Sink for Renewing {
+        async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
+            assert_eq!(message["method"], auxp::certificate::RENEW);
+            let request = message["params"]["certificateRequest"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request.clone());
+            if requests.len() == 1 {
+                return Err("the answer was lost".into());
+            }
+            let uri = "agentux://cmd-0123456789abcdef/org-demo/node-01";
+            Ok(Some(
+                json!({"jsonrpc": "2.0", "id": message["id"], "result": {
+                    "certificate": certificate::issue(&request, uri, 30),
+                    "certificateNotAfter": "2026-12-31T00:00:00Z",
+                }}),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_renewal_is_asked_again_with_the_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.json");
+        let mut identity = config();
+        save_config(&path, &identity).unwrap();
+        let mut messages = Messages::new(identity.clone(), None).unwrap();
+        let command = Renewing {
+            requests: Default::default(),
+        };
+        let mut logged = Vec::new();
+        let mut log = |line: &str| logged.push(line.to_string());
+
+        // Without the capability, nothing is asked.
+        renew_if_due(&mut identity, &path, &command, &messages, &mut log).await;
+        assert!(command.requests.lock().unwrap().is_empty());
+
+        messages
+            .accept_capabilities(vec![auxp::certificate::CAPABILITY.into()])
+            .unwrap();
+        renew_if_due(&mut identity, &path, &command, &messages, &mut log).await;
+        let saved = load_config(&path).unwrap().unwrap();
+        let pending = saved
+            .pending_certificate
+            .clone()
+            .expect("kept before sending");
+        assert_eq!(saved.certificate, None);
+
+        renew_if_due(&mut identity, &path, &command, &messages, &mut log).await;
+        let requests = command.requests.lock().unwrap().clone();
+        assert_eq!(requests, [pending.request.clone(), pending.request.clone()]);
+        let saved = load_config(&path).unwrap().unwrap();
+        assert_eq!(saved.pending_certificate, None);
+        let held = saved.certificate.expect("the certificate, with its key");
+        assert_eq!(held.key, pending.key);
+        assert_eq!(identity, load_config(&path).unwrap().unwrap());
+        assert!(logged.iter().any(|l| l.contains("renewed")), "{logged:?}");
+    }
+
     impl Sink for Failing {
         async fn send(&self, _: &Value) -> Result<Option<Value>, String> {
             Err("down".into())

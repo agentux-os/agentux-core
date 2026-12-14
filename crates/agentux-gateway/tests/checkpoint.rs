@@ -129,6 +129,7 @@ async fn command_pages_through_one_pinned_checkpoint_and_acknowledges_it() {
                     token: "t".into(),
                     command_instance_id: None,
                     trust: None,
+                    ..Default::default()
                 },
                 socket,
                 command,

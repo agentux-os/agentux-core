@@ -61,6 +61,29 @@ pub fn client_config_with(roots: RootCertStore) -> Result<ClientConfig, String> 
         .map(|b| b.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// [`client_config`] that also presents `certificate` (DER) with its key
+/// (PKCS#8 DER) when the server asks for a client certificate: a node's
+/// identity at its Command (agentux ADR 0031).
+pub fn client_config_with_identity(
+    certificate: Vec<u8>,
+    key: Vec<u8>,
+) -> Result<Arc<ClientConfig>, String> {
+    static ROOTS: OnceLock<Result<RootCertStore, String>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(system_roots).clone()?;
+    ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![rustls::pki_types::CertificateDer::from(certificate)],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key,
+            )),
+        )
+        .map(Arc::new)
+        .map_err(|e| format!("cannot use the node certificate: {e}"))
+}
+
 /// The configuration every connection uses, built once.
 pub fn client_config() -> Result<Arc<ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
