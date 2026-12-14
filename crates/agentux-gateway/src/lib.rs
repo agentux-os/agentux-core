@@ -87,6 +87,38 @@ pub struct NodeConfig {
     /// its commands. `None` for nodes set up with a static token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_instance_id: Option<String>,
+    /// What this node trusts from Command (agentux-protocol ADR 0022): its
+    /// CA certificates and command-signing keys. With it, the node offers
+    /// `command.signatures.v1` and verifies every command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+}
+
+/// The trust material a node holds, and whether it is confirmed: checked
+/// against the trust anchor of an `auxe2_` token, the provisioning file or
+/// `aux node trust`. Unconfirmed, it came over the connection alone (trust
+/// on first use).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Trust {
+    #[serde(flatten)]
+    pub material: auxp::signature::TrustMaterial,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+impl Trust {
+    /// Confirms the material when `anchor` is its trust anchor.
+    pub fn confirm(&mut self, anchor: &str) -> Result<(), String> {
+        let own = self.material.anchor()?;
+        if own != anchor.trim().to_ascii_lowercase() {
+            return Err(format!(
+                "the trust anchor {anchor} is not the one of the keys this node holds ({own})"
+            ));
+        }
+        self.confirmed = true;
+        Ok(())
+    }
 }
 
 /// Joins the Command server at `url` with an enrollment token it issued:
@@ -107,6 +139,7 @@ pub async fn enroll(
         node_id: "-".into(),
         token: "-".into(),
         command_instance_id: None,
+        trust: None,
     };
     probe.validate()?;
     let wanted = token_instance(token).ok_or("this is not an AgentUX Command enrollment token")?;
@@ -158,6 +191,7 @@ pub async fn enroll(
     enrolled
         .check()
         .map_err(|e| format!("unexpected answer from Command: {e}"))?;
+    let trust = trust_from(&enrolled, token)?;
     if enrolled.instance_id != wanted {
         return Err("Command answered for another instance".into());
     }
@@ -167,9 +201,31 @@ pub async fn enroll(
         node_id: enrolled.node_id,
         token: enrolled.node_secret,
         command_instance_id: Some(enrolled.instance_id),
+        trust,
     };
     config.validate()?;
     Ok((config, !enrolled.approved))
+}
+
+/// The keys an enrollment returned, checked against an `auxe2_` token's
+/// trust anchor: anything else and the node trusts nothing. With an
+/// `auxe1_` token they are kept unconfirmed.
+fn trust_from(enrolled: &auxp::enrollment::Enrolled, token: &str) -> Result<Option<Trust>, String> {
+    let token = token.trim();
+    enrolled
+        .check_trust(token)
+        .map_err(|e| format!("refused Command's keys: {e}"))?;
+    if enrolled.trust.is_empty() {
+        return Ok(None);
+    }
+    enrolled
+        .trust
+        .check()
+        .map_err(|e| format!("refused Command's keys: {e}"))?;
+    Ok(Some(Trust {
+        material: enrolled.trust.clone(),
+        confirmed: auxp::enrollment::token_trust_anchor(token).is_some(),
+    }))
 }
 
 /// The error a pinned node returns when it reached another Command server.
@@ -577,8 +633,12 @@ impl Messages {
     }
 
     pub fn hello(&mut self, agentux_version: &str) -> Value {
+        let mut capabilities = CAPABILITIES.to_vec();
+        if self.config.trust.is_some() {
+            capabilities.push(auxp::signature::CAPABILITY);
+        }
         let mut params = json!({
-            "capabilities": CAPABILITIES,
+            "capabilities": capabilities,
             "agentuxVersion": agentux_version,
             "supportedProtocolVersions": [PROTOCOL_VERSION],
             "lastSequence": self.state.last_sequence,
@@ -1954,6 +2014,44 @@ mod tests {
         assert_ne!(later.high_water_sequence, binding.high_water_sequence);
     }
 
+    #[test]
+    fn enrollment_keeps_commands_keys_only_when_they_match_the_token() {
+        use auxp::signature::{Ed25519Signer, TrustMaterial};
+        let key = Ed25519Signer::from_seed("k", &[7; 32]).unwrap();
+        let material = TrustMaterial {
+            ca_certificates: vec![],
+            command_keys: vec![key.public_key()],
+        };
+        let anchor = material.anchor().unwrap();
+        let instance = "cmd-0123456789abcdef";
+        let secret = "a".repeat(64);
+        let enrolled = |trust: TrustMaterial| auxp::enrollment::Enrolled {
+            instance_id: instance.into(),
+            organization_id: "org".into(),
+            node_id: "node-01".into(),
+            node_secret: auxp::enrollment::credential(&"b".repeat(64)),
+            approved: true,
+            trust,
+        };
+        let v2 = auxp::enrollment::token_v2(instance, &anchor, &secret);
+        let v1 = auxp::enrollment::token(instance, &secret);
+
+        let trust = trust_from(&enrolled(material.clone()), &v2)
+            .unwrap()
+            .unwrap();
+        assert!(trust.confirmed, "an auxe2_ token confirms the keys");
+        let other = auxp::enrollment::token_v2(instance, &"d".repeat(64), &secret);
+        assert!(trust_from(&enrolled(material.clone()), &other).is_err());
+        assert!(trust_from(&enrolled(TrustMaterial::default()), &v2).is_err());
+
+        let unconfirmed = trust_from(&enrolled(material), &v1).unwrap().unwrap();
+        assert!(!unconfirmed.confirmed, "trust on first use");
+        assert_eq!(
+            trust_from(&enrolled(TrustMaterial::default()), &v1).unwrap(),
+            None
+        );
+    }
+
     fn config() -> NodeConfig {
         NodeConfig {
             command_url: "https://command.example.org/".into(),
@@ -1961,6 +2059,7 @@ mod tests {
             node_id: "node-01".into(),
             token: "secret".into(),
             command_instance_id: Some("cmd-0123456789abcdef".into()),
+            trust: None,
         }
     }
 

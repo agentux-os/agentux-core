@@ -69,6 +69,7 @@ async fn reports_the_node_its_agents_and_limits() {
                     node_id: "node-01".into(),
                     token: "t".into(),
                     command_instance_id: None,
+                    trust: None,
                 },
                 socket,
                 recorder,
@@ -180,6 +181,7 @@ async fn commands_run_wait_for_the_node_or_are_refused() {
         node_id: "node-01".into(),
         token: "t".into(),
         command_instance_id: Some("cmd-0123456789abcdef".into()),
+        trust: None,
     };
     let other_node = NodeConfig {
         node_id: "node-02".into(),
@@ -486,6 +488,7 @@ async fn artifact_get_serves_chunks_only_once_the_lifecycle_is_negotiated() {
         node_id: "node-01".into(),
         token: "t".into(),
         command_instance_id: None,
+        trust: None,
     };
     let get = |id: &str, sha256: &str, offset: u64, max_bytes: u64| {
         json!({ "jsonrpc": "2.0", "id": id, "method": "artifact.get", "params": {

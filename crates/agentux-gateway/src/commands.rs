@@ -871,6 +871,28 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// The refusal of a command whose signature does not verify: error
+/// `command_signature_invalid`, kept in the node's log and reported to
+/// Command as `command.denied`, which shows it to operators.
+fn refuse_unsigned(id: &Value, command_id: &str, method: &str, reason: &str) -> Handled {
+    eprintln!("agentux-gateway: refused {method} {command_id}: {reason}");
+    let mut response = error(id, DENIED, auxp::signature::REASON_INVALID);
+    response["error"]["data"] = json!({ "reason": reason });
+    Handled {
+        response,
+        event: Some((
+            "command.denied".to_string(),
+            json!({
+                "commandId": command_id,
+                "method": method,
+                "reason": auxp::signature::REASON_INVALID,
+                "detail": reason,
+            }),
+        )),
+        gateway_command: None,
+    }
+}
+
 /// Answers one JSON-RPC request from Command: checks it is for this node,
 /// applies the policy, and runs, holds or refuses it.
 pub async fn handle(
@@ -933,13 +955,39 @@ pub async fn handle(
             "provider credentials are not protocol payloads",
         ));
     }
+    // Signed commands (agentux-protocol ADR 0022): a node that holds
+    // Command's keys verifies every command, whatever the hello result says,
+    // so a proxy can not switch it off. Before the record of answers: a
+    // captured command finds nothing there once it has expired.
+    if let Some(trust) = &node.trust
+        && let Err(refusal) = auxp::signature::verify_command(
+            request,
+            &trust.material.command_keys,
+            &auxp::signature::Target {
+                organization_id: &node.organization_id,
+                node_id: &node.node_id,
+                command_instance_id: node.command_instance_id.as_deref(),
+            },
+            jiff_auxp::Timestamp::now(),
+            auxp::signature::DEFAULT_SKEW,
+        )
+    {
+        return refuse_unsigned(&id, &command_id, method, &refusal.to_string());
+    }
     let local = policy;
     let organization_policy = effective_policy(policy);
     let policy = &organization_policy;
     let operation_idempotency_key =
         operation_idempotency_key(method, &params, &node.organization_id);
-    if let Some(answer) = answers.get(&command_id) {
-        return none(answer.clone());
+    if let Some(answer) = answers.get(&command_id).cloned() {
+        // A resend: the same answer, kept for the resend window counted
+        // from this one.
+        if node.trust.is_some()
+            && let Err(e) = answers.put(&command_id, answer.clone())
+        {
+            eprintln!("agentux-gateway: could not keep the answer to {command_id}: {e}");
+        }
+        return none(answer);
     }
     let gateway_command = match method {
         "node.resume" => match params

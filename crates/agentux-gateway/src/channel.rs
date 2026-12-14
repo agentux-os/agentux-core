@@ -346,6 +346,7 @@ mod tests {
             node_id: "node a/1".into(),
             token: "t".into(),
             command_instance_id: None,
+            trust: None,
         };
         assert_eq!(
             connect_url(&config("https://command.example.org/")),

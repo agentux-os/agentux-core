@@ -98,6 +98,7 @@ dependencies = [
  "agentuxd",
  "auxp",
  "futures-util",
+ "jiff 0.2.46",
  "jiff 1.1.0",
  "reqwest",
  "serde",
@@ -352,8 +353,10 @@ dependencies = [
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=efbd2391238543e5a8b998f0a2bc699da687e730#efbd2391238543e5a8b998f0a2bc699da687e730"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b#911a24b51949ccf85b777d4ec5bd7454b966fc1b"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "jiff 0.2.46",
  "serde",
  "serde_json",
@@ -367,6 +370,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1980,7 +1984,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -2132,7 +2136,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2877,6 +2881,12 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"
