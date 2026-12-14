@@ -302,7 +302,7 @@ enum ProvisionCommand {
 #[derive(Subcommand)]
 enum NodeCommand {
     /// Join a Command server with an enrollment token it issued
-    /// (auxe1_...). The token is read from $AGENTUX_NODE_TOKEN, or from the
+    /// (auxe1_... or auxe2_...). The token is read from $AGENTUX_NODE_TOKEN, or from the
     /// first line of stdin, so it stays out of the shell history. The node
     /// pins the server's instance id and takes commands from it only
     Enroll {
@@ -316,7 +316,15 @@ enum NodeCommand {
         /// node-<hostname>]
         #[arg(long)]
         node_id: Option<String>,
+        /// The trust anchor of Command's keys, as `keys.sh anchor` prints it
+        /// on Command's host: the keys the enrollment returns must match it
+        #[arg(long)]
+        trust_anchor: Option<String>,
     },
+    /// Confirm the keys this node received from Command with their trust
+    /// anchor, as `keys.sh anchor` prints it on Command's host (never one
+    /// the Office shows)
+    Trust { anchor: String },
     /// Show where this node reports to (never the token)
     Status,
     /// Forget the Command server: the gateway stops reporting
@@ -450,6 +458,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             url,
             organization,
             node_id,
+            trust_anchor,
         } => {
             let token = match std::env::var("AGENTUX_NODE_TOKEN") {
                 Ok(token) if !token.trim().is_empty() => token,
@@ -461,7 +470,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                 }
             };
             let token = token.trim().to_string();
-            let (config, waiting) = if agentux_gateway::token_instance(&token).is_some() {
+            let (mut config, waiting) = if agentux_gateway::token_instance(&token).is_some() {
                 let hostname = agentux_gateway::default_node_id();
                 let hostname = hostname.trim_start_matches("node-").to_string();
                 tokio::runtime::Builder::new_current_thread()
@@ -484,9 +493,17 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                     node_id: node_id.unwrap_or_else(agentux_gateway::default_node_id),
                     token,
                     command_instance_id: None,
+                    trust: None,
                 };
                 (config, false)
             };
+            if let Some(anchor) = &trust_anchor {
+                config
+                    .trust
+                    .as_mut()
+                    .ok_or("Command returned no keys to check against the trust anchor")?
+                    .confirm(anchor)?;
+            }
             agentux_gateway::save_config(&config_path, &config)?;
             println!(
                 "enrolled {} in {} at {}{}",
@@ -507,19 +524,47 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             );
             Ok(())
         }
+        NodeCommand::Trust { anchor } => {
+            let mut config = agentux_gateway::load_config(&config_path)?
+                .ok_or("not enrolled with a Command server: run `aux node enroll` first")?;
+            config
+                .trust
+                .as_mut()
+                .ok_or("this node holds no keys from Command yet")?
+                .confirm(&anchor)?;
+            agentux_gateway::save_config(&config_path, &config)?;
+            println!("confirmed Command's keys; restart the gateway to use them");
+            Ok(())
+        }
         NodeCommand::Status => {
             match agentux_gateway::load_config(&config_path)? {
-                Some(config) => println!(
-                    "node {} of {} reports to {}{}",
-                    config.node_id,
-                    config.organization_id,
-                    config.command_url,
-                    config
-                        .command_instance_id
-                        .as_deref()
-                        .map(|i| format!(" (Command {i}, pinned)"))
-                        .unwrap_or_else(|| " (static token, not pinned)".into())
-                ),
+                Some(config) => {
+                    println!(
+                        "node {} of {} reports to {}{}",
+                        config.node_id,
+                        config.organization_id,
+                        config.command_url,
+                        config
+                            .command_instance_id
+                            .as_deref()
+                            .map(|i| format!(" (Command {i}, pinned)"))
+                            .unwrap_or_else(|| " (static token, not pinned)".into())
+                    );
+                    match &config.trust {
+                        Some(trust) => println!(
+                            "commands are verified with Command's keys, trust anchor {}{}",
+                            trust.material.anchor()?,
+                            if trust.confirmed {
+                                ""
+                            } else {
+                                " (unconfirmed: check it with `aux node trust`)"
+                            }
+                        ),
+                        None => println!(
+                            "commands are not signed: this node holds no keys from Command"
+                        ),
+                    }
+                }
                 None => println!("not enrolled with a Command server (aux node enroll)"),
             }
             let path = agentux_gateway::commands::policy_path();

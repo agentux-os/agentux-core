@@ -128,6 +128,7 @@ async fn command_pages_through_one_pinned_checkpoint_and_acknowledges_it() {
                     node_id: "node-01".into(),
                     token: "t".into(),
                     command_instance_id: None,
+                    trust: None,
                 },
                 socket,
                 command,

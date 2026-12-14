@@ -47,6 +47,7 @@ async fn a_bundle_is_confirmed_applied_enforced_and_never_rolled_back() {
         node_id: "node-01".into(),
         token: "t".into(),
         command_instance_id: None,
+        trust: None,
     };
     let request = |id: &str, method: &str, extra: Value| {
         let mut params = json!({

@@ -79,6 +79,7 @@ async fn commands_are_answered_in_order_and_a_close_is_explained() {
             node_id: "node-01".into(),
             token: "t".into(),
             command_instance_id: None,
+            trust: None,
         },
         socket,
         CommandOptions {
@@ -200,6 +201,7 @@ async fn a_new_gateway_interrupts_what_the_last_one_left_executing_before_taking
             node_id: "node-01".into(),
             token: "t".into(),
             command_instance_id: None,
+            trust: None,
         },
         socket,
         CommandOptions {

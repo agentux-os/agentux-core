@@ -136,6 +136,9 @@ pub fn apply(
         if let Some(name) = &join.node_name {
             args.extend(["--node-id", name.as_str()]);
         }
+        if let Some(anchor) = &join.trust_anchor {
+            args.extend(["--trust-anchor", anchor.as_str()]);
+        }
         let home_text = home.to_string_lossy().into_owned();
         system.run(
             "runuser",

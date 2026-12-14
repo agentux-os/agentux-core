@@ -5,16 +5,26 @@
 ```sh
 AGENTUX_NODE_TOKEN=... aux node enroll https://command.example.org --organization org-acme
 aux node status
+aux node trust <anchor> # confirm Command's keys (signed commands)
 aux node gateway        # foreground; on AgentUX: systemctl --user enable --now agentux-gateway
 aux node leave
 ```
 
-`enroll` takes an **enrollment token** issued by the Command server (`auxe1_<instanceId>_...`, single use, expiring), read from `$AGENTUX_NODE_TOKEN` or stdin, never from the command line. Before sending it, the node asks the server for its instance id (`GET /v1/instance`) and stops when it is not the server the token names, so a token never goes to another Command server. It then trades the token at `/v1/enroll` for its own credential, its node id (unique on that server) and its organization, and writes `~/.config/agentux/node.json` (mode 0600) with them and the server's **instance id, pinned**:
+`enroll` takes an **enrollment token** issued by the Command server (`auxe1_<instanceId>_...` or `auxe2_<instanceId>_<trust anchor>_...`, single use, expiring), read from `$AGENTUX_NODE_TOKEN` or stdin, never from the command line. Before sending it, the node asks the server for its instance id (`GET /v1/instance`) and stops when it is not the server the token names, so a token never goes to another Command server. It then trades the token at `/v1/enroll` for its own credential, its node id (unique on that server) and its organization, and writes `~/.config/agentux/node.json` (mode 0600) with them and the server's **instance id, pinned**:
 
 - every answer that names the server, and the command connection (`X-AgentUX-Command-Instance`), must carry that instance id; otherwise the gateway stops (a DNS name moved to another Command server takes no node with it);
 - every command must carry it (`commandInstanceId`) and the node's organization, or it is refused.
 
 Two Command servers in one institution therefore never share or take nodes. A node joins a server only with a token from it; there is no discovery. A static token set on the server (`AGENTUX_COMMAND_NODE_TOKENS`) still works with `--organization`, without pinning.
+
+## Signed commands
+
+A Command that holds its keys ([agentux-protocol ADR 0022](https://github.com/agentux-os/agentux-protocol/blob/main/docs/adr/0022-signed-commands.md)) returns them at enrollment: its node CA certificates and command-signing keys. The node keeps them in `node.json`, under `trust`:
+
+- **With an `auxe2_` token**, it checks them against the trust anchor the token carries and refuses the enrollment when they differ, so a proxy can not hand over other keys. They are *confirmed*.
+- **With an `auxe1_` token**, it keeps them *unconfirmed* (trust on first use). Confirm them with the anchor printed on Command's host (`deploy/scripts/keys.sh anchor` there), never one the Office shows: `aux node trust <anchor>`, `aux node enroll --trust-anchor <anchor>`, or `command.trustAnchor` in a [provision file](provision.md).
+
+A node that holds the keys offers `command.signatures.v1` and verifies **every** command before acting on it or looking it up in its record of answers: the signature, the key, `organizationId`, `nodeId`, `commandInstanceId`, and `expiresAt` with 60 seconds of clock skew. It does so whatever the hello result says, so a proxy can not switch it off. A command that fails is refused with `command_signature_invalid`, logged, and reported to Command as `command.denied`. A signed resend gets the answer the node recorded, which is then kept 25 hours from that resend. Nodes must keep time (chronyd on AgentUX OS). `aux node status` shows the anchor in use and whether it is confirmed.
 
 ## TLS
 

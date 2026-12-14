@@ -11,6 +11,8 @@ command:                      # optional: join this Command server
   url: https://command.acme.org
   enrollmentToken: auxe1_cmd-…_…   # single use, issued by that server
   nodeName: build-01          # optional
+  trustAnchor: 75912cbc…      # optional: keys.sh anchor on Command's host; the keys
+                              # the enrollment returns must match it
 policy:                       # optional: /etc/agentux/node-policy.yaml
   commands:
     run.start: allow
