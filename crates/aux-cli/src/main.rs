@@ -570,9 +570,14 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                     }
                     match (&config.certificate, &config.pending_certificate) {
                         (Some(held), pending) => println!(
-                            "identifies itself with a certificate valid until {}{}",
+                            "identifies itself with a certificate valid until {}{}{}",
                             held.not_after,
-                            if pending.is_some() { " (renewing)" } else { "" }
+                            if pending.is_some() { " (renewing)" } else { "" },
+                            if config.token.is_empty() {
+                                "; no credential left: past that date, enroll it again"
+                            } else {
+                                ""
+                            }
                         ),
                         (None, Some(_)) => {
                             println!(

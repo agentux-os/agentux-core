@@ -139,9 +139,19 @@ pub async fn command_loop(
                 }
             }
         }
+        // The certificate and credential as on disk: the gateway renews the
+        // one and may delete the other.
+        if let Some(path) = &options.config_path
+            && let Ok(Some(saved)) = crate::load_config(path)
+        {
+            config.certificate = saved.certificate;
+            config.token = saved.token;
+        }
         let request = match connect_url(&config).into_client_request() {
             Ok(mut request) => {
-                if let Ok(value) = format!("Bearer {}", config.token).parse() {
+                if !config.token.is_empty()
+                    && let Ok(value) = format!("Bearer {}", config.token).parse()
+                {
                     request.headers_mut().insert("Authorization", value);
                 }
                 request
@@ -151,12 +161,6 @@ pub async fn command_loop(
                 return;
             }
         };
-        // The certificate as on disk: the gateway renews it.
-        if let Some(path) = &options.config_path
-            && let Ok(Some(saved)) = crate::load_config(path)
-        {
-            config.certificate = saved.certificate;
-        }
         let tls = match crate::certificate::tls_config(&config) {
             Ok(config) => tokio_tungstenite::Connector::Rustls(config),
             Err(e) => {
