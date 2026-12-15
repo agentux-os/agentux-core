@@ -97,10 +97,13 @@ dependencies = [
  "agentux-tls",
  "agentuxd",
  "auxp",
+ "base64 0.23.1",
  "futures-util",
  "jiff 0.2.46",
  "jiff 1.1.0",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -108,6 +111,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "x509-parser",
 ]
 
 [[package]]
@@ -353,7 +357,7 @@ dependencies = [
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b#911a24b51949ccf85b777d4ec5bd7454b966fc1b"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=eaa2e02ca7a98c421ec478fbaece24a803556a81#eaa2e02ca7a98c421ec478fbaece24a803556a81"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1872,6 +1876,7 @@ version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
+ "aws-lc-rs",
  "pem",
  "ring",
  "rustls-pki-types",
@@ -3258,6 +3263,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",

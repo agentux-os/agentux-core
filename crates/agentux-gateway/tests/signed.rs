@@ -37,6 +37,7 @@ fn node(trust: Option<&Ed25519Signer>) -> NodeConfig {
             },
             confirmed: true,
         }),
+        ..Default::default()
     }
 }
 

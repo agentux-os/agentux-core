@@ -494,6 +494,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                     token,
                     command_instance_id: None,
                     trust: None,
+                    ..Default::default()
                 };
                 (config, false)
             };
@@ -525,14 +526,17 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             Ok(())
         }
         NodeCommand::Trust { anchor } => {
-            let mut config = agentux_gateway::load_config(&config_path)?
+            agentux_gateway::load_config(&config_path)?
                 .ok_or("not enrolled with a Command server: run `aux node enroll` first")?;
-            config
-                .trust
-                .as_mut()
-                .ok_or("this node holds no keys from Command yet")?
-                .confirm(&anchor)?;
-            agentux_gateway::save_config(&config_path, &config)?;
+            // Only the keys change: the gateway may renew the certificate
+            // meanwhile.
+            let mut confirmed = Err("this node holds no keys from Command yet".to_string());
+            agentux_gateway::update_config(&config_path, |config| {
+                if let Some(trust) = config.trust.as_mut() {
+                    confirmed = trust.confirm(&anchor);
+                }
+            })?;
+            confirmed?;
             println!("confirmed Command's keys; restart the gateway to use them");
             Ok(())
         }
@@ -562,6 +566,21 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                         ),
                         None => println!(
                             "commands are not signed: this node holds no keys from Command"
+                        ),
+                    }
+                    match (&config.certificate, &config.pending_certificate) {
+                        (Some(held), pending) => println!(
+                            "identifies itself with a certificate valid until {}{}",
+                            held.not_after,
+                            if pending.is_some() { " (renewing)" } else { "" }
+                        ),
+                        (None, Some(_)) => {
+                            println!(
+                                "identifies itself with its credential (certificate requested)"
+                            )
+                        }
+                        (None, None) => println!(
+                            "identifies itself with its credential: no certificate (Command has no node CA, or the gateway has not connected yet)"
                         ),
                     }
                 }

@@ -151,7 +151,13 @@ pub async fn command_loop(
                 return;
             }
         };
-        let tls = match agentux_tls::client_config() {
+        // The certificate as on disk: the gateway renews it.
+        if let Some(path) = &options.config_path
+            && let Ok(Some(saved)) = crate::load_config(path)
+        {
+            config.certificate = saved.certificate;
+        }
+        let tls = match crate::certificate::tls_config(&config) {
             Ok(config) => tokio_tungstenite::Connector::Rustls(config),
             Err(e) => {
                 let _ = out.send(Out::Log(format!("no TLS for commands: {e}")));
@@ -372,9 +378,11 @@ fn keep_keys(
         }
     };
     let mut updated = config.clone();
-    updated.trust = Some(trust);
+    updated.trust = Some(trust.clone());
+    // Only the keys change on disk: the gateway may have renewed the
+    // certificate since this connection read the config.
     if let Some(path) = path
-        && let Err(e) = crate::save_config(path, &updated)
+        && let Err(e) = crate::update_config(path, |saved| saved.trust = Some(trust))
     {
         return serde_json::json!({ "jsonrpc": "2.0", "id": id,
             "error": { "code": commands::FAILED, "message": format!("cannot keep Command's keys: {e}") } });
@@ -408,6 +416,7 @@ mod tests {
             token: "t".into(),
             command_instance_id: None,
             trust: None,
+            ..Default::default()
         };
         assert_eq!(
             connect_url(&config("https://command.example.org/")),
