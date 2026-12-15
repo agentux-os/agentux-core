@@ -44,7 +44,9 @@ A Command with a node CA ([agentux ADR 0031](https://github.com/agentux-os/agent
 - **Renewal.** The node offers `node.certificates.v1` in its hello. When Command accepts it and a third of the certificate's life is left, or the node has none yet (enrolled before, or with a Command that had no CA then), the gateway makes a new key and request, writes them to `node.json` as `pendingCertificate` *before* sending them, and sends `node.certificate.renew`. A lost answer is asked for again with the same request, and Command returns the same certificate. With the answer, the new key and certificate replace the old ones together and the next requests present it.
 - A Command without a node CA ignores the request, and the node keeps using its credential.
 
-`aux node status` shows the certificate and until when it is valid. The node still sends its credential with every request; Command will refuse it from nodes that must use a certificate in a later release.
+- **The credential goes.** Once the node has a certificate, the gateway checks, at most once an hour, whether Command takes it alone: it sends a heartbeat with neither credential nor certificate, which Command must refuse (401), then one with the certificate only, which Command must accept. Then it deletes the credential from `node.json` and stops sending it, so nothing that works without the node's key is left on disk. Behind a proxy that terminates TLS, the second request fails and the node keeps its credential. Nodes with a static token keep it.
+
+`aux node status` shows the certificate, until when it is valid, and whether the credential is gone. A node without a credential whose certificate expired (offline for more than its lifetime) is enrolled again with a new token. An organization can make Command refuse credentials altogether with `organization.node_authentication: certificate` in its definition.
 
 ## What it sends (read-only phase)
 

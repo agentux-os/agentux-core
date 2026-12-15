@@ -81,7 +81,10 @@ pub struct NodeConfig {
     pub command_url: String,
     pub organization_id: String,
     pub node_id: String,
-    /// The node's own, scoped credential at Command.
+    /// The node's own, scoped credential at Command. Empty once the node
+    /// proved Command takes its certificate alone (agentux ADR 0031): it
+    /// then has no secret that works without its key.
+    #[serde(default)]
     pub token: String,
     /// The Command server's instance id, pinned at enrollment: the node
     /// stops talking to a server that answers with another one, and refuses
@@ -296,11 +299,13 @@ impl NodeConfig {
         for (name, value) in [
             ("organization", &self.organization_id),
             ("node id", &self.node_id),
-            ("token", &self.token),
         ] {
             if value.trim().is_empty() {
                 return Err(format!("the {name} is empty"));
             }
+        }
+        if self.token.trim().is_empty() && self.certificate.is_none() {
+            return Err("the node has neither a credential nor a certificate".into());
         }
         Ok(())
     }
@@ -1249,9 +1254,19 @@ pub trait Sink {
         message: &Value,
     ) -> impl std::future::Future<Output = Result<Option<Value>, String>> + Send;
 
-    /// Presents `config`'s certificate from now on (after a renewal).
+    /// Presents `config`'s certificate, and sends its credential, from now
+    /// on (after a renewal, or once the credential is deleted).
     fn reload(&self, _config: &NodeConfig) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Sends `message` with the node's certificate and without its
+    /// credential: whether Command accepted it.
+    fn probe(
+        &self,
+        _message: &Value,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + Send {
+        async { Ok(false) }
     }
 }
 
@@ -1259,7 +1274,8 @@ pub trait Sink {
 pub struct Http {
     client: std::sync::RwLock<reqwest::Client>,
     url: String,
-    token: String,
+    /// Empty when the node has none (certificate only).
+    token: std::sync::RwLock<String>,
     pinned: Option<String>,
 }
 
@@ -1268,9 +1284,32 @@ impl Http {
         Ok(Self {
             client: std::sync::RwLock::new(Self::client(config)?),
             url: config.endpoint(),
-            token: config.token.clone(),
+            token: std::sync::RwLock::new(config.token.clone()),
             pinned: config.command_instance_id.clone(),
         })
+    }
+
+    /// POSTs `message`, with the credential when `with_credential` and the
+    /// node has one.
+    async fn post(
+        &self,
+        message: &Value,
+        with_credential: bool,
+    ) -> Result<reqwest::Response, String> {
+        let client = self
+            .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let token = self.token.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut request = client.post(&self.url).json(message);
+        if with_credential && !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        request
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach Command: {e}"))
     }
 
     /// A client presenting the node's certificate, when it has one.
@@ -1288,22 +1327,32 @@ impl Sink for Http {
     fn reload(&self, config: &NodeConfig) -> Result<(), String> {
         let client = Self::client(config)?;
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = client;
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) = config.token.clone();
         Ok(())
     }
 
-    async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
-        let client = self
-            .client
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let response = client
+    async fn probe(&self, message: &Value) -> Result<bool, String> {
+        // Command must refuse the message with neither (it does not take
+        // anything from anyone), and take it with the certificate alone.
+        let anonymous = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("agentux-gateway/", env!("CARGO_PKG_VERSION")))
+            .use_preconfigured_tls((*agentux_tls::client_config()?).clone())
+            .build()
+            .map_err(|e| e.to_string())?
             .post(&self.url)
-            .bearer_auth(&self.token)
             .json(message)
             .send()
             .await
             .map_err(|e| format!("cannot reach Command: {e}"))?;
+        if anonymous.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(false);
+        }
+        Ok(self.post(message, false).await?.status().is_success())
+    }
+
+    async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
+        let response = self.post(message, true).await?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         // A pinned node checks every answer that names the server.
@@ -1518,6 +1567,52 @@ async fn renew_if_due(
     }
 }
 
+/// How often a node with a certificate and a credential checks whether
+/// Command takes the certificate alone.
+const CREDENTIAL_PROBE_EVERY: Duration = Duration::from_secs(3600);
+
+/// Deletes the node's credential once Command takes its certificate alone
+/// (agentux ADR 0031): from then on, nothing that works without the node's
+/// key is left on disk. A node behind a proxy that terminates TLS never
+/// gets there and keeps its credential. Nodes with a static token (no
+/// pinned Command) keep it.
+async fn drop_credential_if_unneeded(
+    config: &mut NodeConfig,
+    path: &Path,
+    sink: &impl Sink,
+    messages: &mut Messages,
+    last_probe: &mut Option<std::time::Instant>,
+    log: &mut impl FnMut(&str),
+) {
+    if config.token.is_empty()
+        || config.certificate.is_none()
+        || config.pending_certificate.is_some()
+        || config.command_instance_id.is_none()
+        || last_probe.is_some_and(|at| at.elapsed() < CREDENTIAL_PROBE_EVERY)
+    {
+        return;
+    }
+    *last_probe = Some(std::time::Instant::now());
+    let heartbeat = messages.heartbeat(NodeOperationalStatus::Ready, 0, 0);
+    match sink.probe(&heartbeat).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            return log(&format!(
+                "cannot check whether Command takes the certificate alone: {e}"
+            ));
+        }
+    }
+    match update_config(path, |saved| saved.token.clear()) {
+        Ok(saved) => *config = saved,
+        Err(e) => return log(&format!("cannot delete the node credential: {e}")),
+    }
+    if let Err(e) = sink.reload(config) {
+        log(&format!("cannot stop sending the node credential: {e}"));
+    }
+    log("Command takes this node's certificate alone: its credential is deleted");
+}
+
 /// Runs the gateway until `agentuxd` goes away for good or `stop` fires.
 /// Reconnects to `agentuxd` and retries Command with backoff.
 #[allow(clippy::too_many_arguments)]
@@ -1588,8 +1683,18 @@ async fn run_loop(
         messages.accept_capabilities(capabilities)?;
     }
     messages.commit_outbox(&outbox)?;
+    let mut last_probe = None;
     if let Some(path) = &config_path {
         renew_if_due(&mut identity, path, &sink, &messages, log).await;
+        drop_credential_if_unneeded(
+            &mut identity,
+            path,
+            &sink,
+            &mut messages,
+            &mut last_probe,
+            log,
+        )
+        .await;
     }
     tokio::pin!(stop);
 
@@ -1647,6 +1752,8 @@ async fn run_loop(
                 _ = heartbeat.tick() => {
                     if let Some(path) = &config_path {
                         renew_if_due(&mut identity, path, &sink, &messages, log).await;
+                        drop_credential_if_unneeded(&mut identity, path, &sink, &mut messages, &mut last_probe, log)
+                            .await;
                     }
                     let runs = client.list_runs().await.unwrap_or_default();
                     let active = runs.iter().filter(|r| !r.status.is_terminal()).count();
@@ -2955,6 +3062,126 @@ mod tests {
         assert_eq!(held.key, pending.key);
         assert_eq!(identity, load_config(&path).unwrap().unwrap());
         assert!(logged.iter().any(|l| l.contains("renewed")), "{logged:?}");
+    }
+
+    /// Command answering credential probes with `takes`.
+    struct Probed {
+        takes: bool,
+        probes: std::sync::Mutex<usize>,
+        reloaded_token: std::sync::Mutex<Option<String>>,
+    }
+
+    impl Sink for Probed {
+        async fn send(&self, _message: &Value) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+
+        fn reload(&self, config: &NodeConfig) -> Result<(), String> {
+            *self.reloaded_token.lock().unwrap() = Some(config.token.clone());
+            Ok(())
+        }
+
+        async fn probe(&self, message: &Value) -> Result<bool, String> {
+            assert_eq!(message["method"], "node.heartbeat");
+            *self.probes.lock().unwrap() += 1;
+            Ok(self.takes)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_credential_goes_once_command_takes_the_certificate_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.json");
+        let pending = certificate::new_key().unwrap();
+        let held = NodeCertificate {
+            certificate: "AA".into(),
+            key: pending.key,
+            not_before: "2026-12-01T00:00:00Z".into(),
+            not_after: "2026-12-31T00:00:00Z".into(),
+        };
+        let with_certificate = NodeConfig {
+            certificate: Some(held),
+            ..config()
+        };
+        let mut log = |_: &str| {};
+        let command = |takes| Probed {
+            takes,
+            probes: Default::default(),
+            reloaded_token: Default::default(),
+        };
+
+        // Behind a proxy that terminates TLS: kept, and asked again only an
+        // hour later.
+        let mut identity = with_certificate.clone();
+        save_config(&path, &identity).unwrap();
+        let mut messages = Messages::new(identity.clone(), None).unwrap();
+        let mut last_probe = None;
+        let proxied = command(false);
+        for _ in 0..2 {
+            drop_credential_if_unneeded(
+                &mut identity,
+                &path,
+                &proxied,
+                &mut messages,
+                &mut last_probe,
+                &mut log,
+            )
+            .await;
+        }
+        assert_eq!(*proxied.probes.lock().unwrap(), 1);
+        assert_eq!(load_config(&path).unwrap().unwrap().token, "secret");
+
+        // Command's own TLS: deleted on disk, and no longer sent.
+        let direct = command(true);
+        let mut last_probe = None;
+        drop_credential_if_unneeded(
+            &mut identity,
+            &path,
+            &direct,
+            &mut messages,
+            &mut last_probe,
+            &mut log,
+        )
+        .await;
+        let saved = load_config(&path).unwrap().unwrap();
+        assert_eq!(saved.token, "");
+        assert!(saved.certificate.is_some());
+        assert_eq!(identity, saved);
+        assert_eq!(direct.reloaded_token.lock().unwrap().as_deref(), Some(""));
+
+        // Not without a certificate, nor with a static token.
+        for kept in [
+            config(),
+            NodeConfig {
+                command_instance_id: None,
+                ..with_certificate.clone()
+            },
+        ] {
+            let mut kept = kept;
+            save_config(&path, &kept).unwrap();
+            let never = command(true);
+            drop_credential_if_unneeded(
+                &mut kept,
+                &path,
+                &never,
+                &mut messages,
+                &mut None,
+                &mut log,
+            )
+            .await;
+            assert_eq!(*never.probes.lock().unwrap(), 0);
+            assert_eq!(load_config(&path).unwrap().unwrap().token, "secret");
+        }
+
+        // A node with neither is not a valid config.
+        assert!(
+            NodeConfig {
+                token: String::new(),
+                ..config()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     impl Sink for Failing {
