@@ -546,9 +546,78 @@ impl Negotiated {
     }
 }
 
+/// Optional node metadata advertised to Command in `node.hello` and
+/// `node.heartbeat` (ADR 0032 Phase 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeMetadata {
+    /// `workstation` or `autonomous_container`.
+    pub node_kind: Option<String>,
+    /// Maximum concurrent active runs advertised in `capacity.maxActiveRuns`.
+    pub max_active_runs: Option<usize>,
+    /// Whether `agentuxd` runs with `--auto-approve-permissions`.
+    pub auto_approve_permissions: Option<bool>,
+}
+
+impl NodeMetadata {
+    /// Reads `AGENTUX_NODE_KIND`, `AGENTUX_NODE_MAX_ACTIVE_RUNS`, and
+    /// `AGENTUX_NODE_AUTO_APPROVE_PERMISSIONS` when set.
+    pub fn from_env() -> Result<Self, String> {
+        let node_kind = env::var("AGENTUX_NODE_KIND")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let max_active_runs = env::var("AGENTUX_NODE_MAX_ACTIVE_RUNS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                v.parse::<usize>().map_err(|_| {
+                    format!("AGENTUX_NODE_MAX_ACTIVE_RUNS must be an integer >= 1, got {v:?}")
+                })
+            })
+            .transpose()?;
+        let auto_approve_permissions = env::var("AGENTUX_NODE_AUTO_APPROVE_PERMISSIONS")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .map(|v| match v.as_str() {
+                "1" | "true" => Ok(true),
+                "0" | "false" => Ok(false),
+                _ => Err(format!(
+                    "AGENTUX_NODE_AUTO_APPROVE_PERMISSIONS must be 0/1/true/false, got {v:?}"
+                )),
+            })
+            .transpose()?;
+        let metadata = Self {
+            node_kind,
+            max_active_runs,
+            auto_approve_permissions,
+        };
+        metadata.validate()?;
+        Ok(metadata)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(kind) = &self.node_kind
+            && !matches!(kind.as_str(), "workstation" | "autonomous_container")
+        {
+            return Err(format!(
+                "nodeKind must be workstation or autonomous_container, got {kind:?}"
+            ));
+        }
+        if let Some(max) = self.max_active_runs
+            && max < 1
+        {
+            return Err("capacity.maxActiveRuns must be >= 1".into());
+        }
+        Ok(())
+    }
+}
+
 /// Builds AUXP messages for one node.
 pub struct Messages {
     config: NodeConfig,
+    metadata: NodeMetadata,
     negotiated: Option<Negotiated>,
     state: State,
     state_path: Option<PathBuf>,
@@ -575,11 +644,19 @@ impl Messages {
             .unwrap_or_default();
         Ok(Self {
             config,
+            metadata: NodeMetadata::default(),
             negotiated: None,
             state,
             state_path,
             counter: 0,
         })
+    }
+
+    /// Attaches optional node metadata (`nodeKind`, `maxActiveRuns`,
+    /// `autoApprovePermissions`) advertised in hello and heartbeat messages.
+    pub fn with_metadata(mut self, metadata: NodeMetadata) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// Keeps `negotiated` in step with the capabilities Command accepts.
@@ -716,6 +793,12 @@ impl Messages {
         if let Some(applied) = applied_catalog(&self.config.organization_id) {
             params["appliedCatalog"] = applied;
         }
+        if let Some(kind) = &self.metadata.node_kind {
+            params["nodeKind"] = json!(kind);
+        }
+        if let Some(auto_approve) = self.metadata.auto_approve_permissions {
+            params["autoApprovePermissions"] = json!(auto_approve);
+        }
         self.request("node.hello", params)
     }
 
@@ -727,9 +810,13 @@ impl Messages {
         active_runs: usize,
         waiting: usize,
     ) -> Value {
+        let mut capacity = json!({ "activeRuns": active_runs, "waitingForHuman": waiting });
+        if let Some(max) = self.metadata.max_active_runs {
+            capacity["maxActiveRuns"] = json!(max);
+        }
         let params = self.base(json!({
             "status": status,
-            "capacity": { "activeRuns": active_runs, "waitingForHuman": waiting },
+            "capacity": capacity,
         }));
         json!({ "jsonrpc": "2.0", "method": "node.heartbeat", "params": params })
     }
@@ -1623,9 +1710,37 @@ pub async fn run(
     state_path: Option<PathBuf>,
     agentux_version: &str,
     commands: Option<channel::CommandOptions>,
+    log: impl FnMut(&str),
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let metadata = NodeMetadata::from_env().unwrap_or_default();
+    run_with_metadata(
+        config,
+        socket,
+        sink,
+        state_path,
+        agentux_version,
+        commands,
+        metadata,
+        log,
+        stop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_metadata(
+    config: NodeConfig,
+    socket: PathBuf,
+    sink: impl Sink,
+    state_path: Option<PathBuf>,
+    agentux_version: &str,
+    commands: Option<channel::CommandOptions>,
+    metadata: NodeMetadata,
     mut log: impl FnMut(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    metadata.validate()?;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<channel::Out>();
     let negotiated = Negotiated::default();
     let config_path = commands
@@ -1648,6 +1763,7 @@ pub async fn run(
         sink,
         state_path,
         agentux_version,
+        metadata,
         negotiated,
         &mut out_rx,
         &mut log,
@@ -1668,13 +1784,18 @@ async fn run_loop(
     sink: impl Sink,
     state_path: Option<PathBuf>,
     agentux_version: &str,
+    metadata: NodeMetadata,
     negotiated: Negotiated,
     out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<channel::Out>,
     log: &mut impl FnMut(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let mut identity = config.clone();
-    let mut messages = Messages::new(config, state_path)?;
+    let initial_capacity = match metadata.max_active_runs {
+        Some(max) => json!({ "maxActiveRuns": max }),
+        None => json!({}),
+    };
+    let mut messages = Messages::new(config, state_path)?.with_metadata(metadata);
     messages.share_capabilities(negotiated);
     let mut outbox = messages.pending_outbox();
     outbox.push(messages.hello(agentux_version));
@@ -1733,7 +1854,7 @@ async fn run_loop(
         let mut node_state = NodeState {
             node_id: messages.config.node_id.clone(),
             status: NodeOperationalStatus::Ready,
-            capacity: json!({}),
+            capacity: initial_capacity.clone(),
         };
         if let Err(error) = client.replace_node_state(&node_state).await {
             log(&format!("cannot persist node readiness: {error}"));
@@ -1744,6 +1865,20 @@ async fn run_loop(
                     node_state.status = NodeOperationalStatus::Draining;
                     if let Err(error) = client.replace_node_state(&node_state).await {
                         log(&format!("cannot persist node shutdown state: {error}"));
+                    }
+                    let runs = client.list_runs().await.unwrap_or_default();
+                    let active = runs.iter().filter(|r| !r.status.is_terminal()).count();
+                    let waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
+                    outbox.push(messages.heartbeat(node_state.status, active, waiting));
+                    if let Ok(Ok(Some(event))) =
+                        tokio::time::timeout(Duration::from_millis(250), events.next()).await
+                    {
+                        if let Some(message) = messages.from_event(&event) {
+                            outbox.push(message);
+                        }
+                        let _ = messages.commit_local_event(event.seq, &outbox);
+                    } else {
+                        let _ = messages.commit_outbox(&outbox);
                     }
                     let _ = outbox.flush(&sink, messages.replay_enabled()).await;
                     let _ = messages.commit_outbox(&outbox);
@@ -2152,6 +2287,49 @@ mod tests {
             assert_eq!(heartbeat["params"]["status"], wire);
             auxp::validate(&heartbeat).unwrap();
         }
+    }
+
+    #[test]
+    fn metadata_populates_hello_and_heartbeat_and_validates() {
+        let metadata = NodeMetadata {
+            node_kind: Some("autonomous_container".into()),
+            max_active_runs: Some(2),
+            auto_approve_permissions: Some(false),
+        };
+        metadata.validate().unwrap();
+
+        let mut messages = Messages::new(config(), None)
+            .unwrap()
+            .with_metadata(metadata);
+        let hello = messages.hello("0.5.6");
+        assert_eq!(hello["params"]["nodeKind"], "autonomous_container");
+        assert_eq!(hello["params"]["autoApprovePermissions"], false);
+
+        let hb = messages.heartbeat(NodeOperationalStatus::Ready, 1, 0);
+        assert_eq!(hb["params"]["capacity"]["maxActiveRuns"], 2);
+        assert_eq!(hb["params"]["capacity"]["activeRuns"], 1);
+        auxp::validate(&hb).unwrap();
+
+        let plain = Messages::new(config(), None).unwrap().hello("0.5.6");
+        assert!(plain["params"].get("nodeKind").is_none());
+        assert!(plain["params"].get("autoApprovePermissions").is_none());
+
+        assert!(
+            NodeMetadata {
+                node_kind: Some("invalid".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NodeMetadata {
+                max_active_runs: Some(0),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

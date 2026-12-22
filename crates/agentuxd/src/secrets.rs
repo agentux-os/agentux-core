@@ -11,9 +11,20 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Every variable the cockpit can keep a key for.
+/// Every variable the cockpit can keep a key for (shared across generic
+/// providers such as OpenCode).
 pub const VARIABLES: &[&str] = &[
     "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+];
+
+/// Every harness-scoped secret variable that sandboxes must strip from other
+/// harnesses (includes vendor OAuth tokens not shared with OpenCode).
+pub const ALL_VARIABLES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "OPENROUTER_API_KEY",
@@ -26,7 +37,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The variables a harness's CLI reads its key from.
 pub fn variables(harness: &str) -> &'static [&'static str] {
     match harness {
-        "claude-code" => &["ANTHROPIC_API_KEY"],
+        "claude-code" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
         "codex" => &["OPENAI_API_KEY"],
         "antigravity" => &["GEMINI_API_KEY"],
         // OpenCode works with any provider.
@@ -107,9 +118,15 @@ mod tests {
 
     #[test]
     fn each_harness_reads_its_vendors_key() {
-        assert_eq!(variables("claude-code"), ["ANTHROPIC_API_KEY"]);
+        assert_eq!(
+            variables("claude-code"),
+            ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]
+        );
         assert_eq!(variables("codex"), ["OPENAI_API_KEY"]);
+        assert!(!variables("codex").contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert_eq!(variables("opencode").len(), VARIABLES.len());
+        assert!(!variables("opencode").contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(ALL_VARIABLES.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(variables("fake").is_empty());
     }
 
