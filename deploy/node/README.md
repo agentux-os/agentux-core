@@ -48,6 +48,7 @@ Runs non-root as `uid/gid 10002` (distinct from `agentux-command`'s `10001`).
 `deploy/node/node-policy.yaml` sets `agents.isolation: required` and `catalog.apply: confirm`. Running `isolation.agents.mode: none` inside a persistent multi-run container is prohibited (ADR 0024 / ADR 0031).
 
 - Use a minimal seccomp profile permitting user namespaces and `/dev/net/tun` — never `--privileged`, `--security-opt seccomp=unconfined`, or `--security-opt label=disable`.
+- In rootless Podman, pass `--security-opt unmask=/proc/*` (Quadlet `Unmask=/proc/*`) so nested `bwrap --unshare-user --unshare-pid --proc /proc` can mount a private `/proc` inside the container without `--privileged`.
 - Do **not** remove `pasta --no-map-gw`; verify container DNS resolution works under `--no-map-gw`.
 - If a runtime cannot support nested `bwrap` + `pasta`, use VM-isolated nodes (`aux provision`) until Phase 2's single-run ephemeral `container` mode ships.
 - Delete the single-use enrollment secret after first boot succeeds (`node.json` is persisted).

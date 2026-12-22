@@ -70,8 +70,12 @@ jobs:
       - name: Verify nested Bubblewrap availability (no --privileged)
         run: |
           set -euo pipefail
-          podman run --rm --entrypoint sh "$IMAGE" -c '
-            bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
-              --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
-              --unshare-pid --unshare-net --die-with-parent -- /usr/bin/true
-          '
+          podman run --rm \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --security-opt unmask=/proc/* \
+            --entrypoint sh "$IMAGE" -c '
+              bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+                --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+                --unshare-user --unshare-pid --unshare-net --die-with-parent -- /usr/bin/true
+            '
