@@ -158,7 +158,7 @@ pub async fn execute(
                 .map_err(failed)?;
             value(saved)
         }
-        "run.start" => start_run(client, params).await,
+        "run.start" => start_run(client, local, params).await,
         "catalog.apply" => {
             let path = local.organization_file().ok_or_else(|| {
                 catalog_failure(FailureCode::CatalogUnavailable, "HOME is not set")
@@ -333,8 +333,14 @@ async fn artifact_chunk(
 
 /// `run.start`: the project the node has for `repository` (a registered
 /// project whose origin is that URL), or a fresh clone into ~/src.
-async fn start_run(client: &mut Client, params: &Value) -> Result<Value, Failure> {
+async fn start_run(client: &mut Client, policy: &Policy, params: &Value) -> Result<Value, Failure> {
     let repository = param(params, "repository")?;
+    if !policy.allows_repository(repository) {
+        return Err((
+            DENIED,
+            format!("repository is not permitted by node policy allowlist: {repository}"),
+        ));
+    }
     let prompt = param(params, "prompt")?;
     let path = match local_project(client, repository).await? {
         Some(path) => path,

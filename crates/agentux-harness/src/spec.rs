@@ -22,17 +22,23 @@ impl HarnessSpec {
     /// (<https://github.com/agentclientprotocol/registry>) so a run does not
     /// change behavior when an adapter is released.
     pub fn builtin() -> Vec<Self> {
+        let acp_dir = std::env::var_os("AGENTUX_ACP_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/opt/agentux/acp"));
+        let (claude_cmd, claude_args) = resolve_acp_command(
+            &acp_dir,
+            "claude-agent-acp",
+            "@agentclientprotocol/claude-agent-acp@0.85.1",
+        );
+        let (codex_cmd, codex_args) = resolve_acp_command(
+            &acp_dir,
+            "codex-acp",
+            "@agentclientprotocol/codex-acp@2.1.1",
+        );
         vec![
-            Self::new(
-                "claude-code",
-                "npx",
-                &["-y", "@agentclientprotocol/claude-agent-acp@0.85.1"],
-            ),
-            Self::new(
-                "codex",
-                "npx",
-                &["-y", "@agentclientprotocol/codex-acp@2.1.1"],
-            ),
+            Self::from_owned("claude-code", claude_cmd, claude_args),
+            Self::from_owned("codex", codex_cmd, codex_args),
             Self::new("opencode", "opencode", &["acp"]),
             Self {
                 experimental: true,
@@ -47,10 +53,18 @@ impl HarnessSpec {
     }
 
     fn new(id: &str, command: &str, args: &[&str]) -> Self {
+        Self::from_owned(
+            id,
+            command.to_string(),
+            args.iter().map(|arg| arg.to_string()).collect(),
+        )
+    }
+
+    fn from_owned(id: &str, command: String, args: Vec<String>) -> Self {
         Self {
             id: id.to_string(),
-            command: command.to_string(),
-            args: args.iter().map(|arg| arg.to_string()).collect(),
+            command,
+            args,
             env: Vec::new(),
             experimental: false,
         }
@@ -127,6 +141,26 @@ impl HarnessSpec {
             .chain(self.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// Uses a pre-installed read-only ACP binary under `<acp_dir>/node_modules/.bin`
+/// when present (avoiding cold-start `npx -y` downloads in container images);
+/// falls back to `npx -y <package>`.
+fn resolve_acp_command(
+    acp_dir: &std::path::Path,
+    bin_name: &str,
+    fallback_pkg: &str,
+) -> (String, Vec<String>) {
+    let candidate = acp_dir.join("node_modules").join(".bin").join(bin_name);
+    let candidate_str = candidate.to_string_lossy();
+    if on_path(&candidate_str) {
+        (candidate_str.into_owned(), Vec::new())
+    } else {
+        (
+            "npx".to_string(),
+            vec!["-y".to_string(), fallback_pkg.to_string()],
+        )
     }
 }
 
@@ -208,5 +242,36 @@ mod tests {
             HarnessSpec::find("opencode").unwrap().command_line(),
             "opencode acp"
         );
+    }
+
+    #[test]
+    fn resolves_preinstalled_acp_binary_or_falls_back_to_npx() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd, args) = resolve_acp_command(
+            dir.path(),
+            "claude-agent-acp",
+            "@agentclientprotocol/claude-agent-acp@0.85.1",
+        );
+        assert_eq!(cmd, "npx");
+        assert_eq!(args, ["-y", "@agentclientprotocol/claude-agent-acp@0.85.1"]);
+
+        let bin_dir = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude-agent-acp");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let (cmd, args) = resolve_acp_command(
+            dir.path(),
+            "claude-agent-acp",
+            "@agentclientprotocol/claude-agent-acp@0.85.1",
+        );
+        assert_eq!(cmd, bin.to_string_lossy());
+        assert!(args.is_empty());
     }
 }

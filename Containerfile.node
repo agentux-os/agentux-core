@@ -1,0 +1,75 @@
+# Lightweight headless AgentUX autonomous worker node (ADR 0032).
+#
+# Build (pin the Fedora base image by @sha256: digest in release pipelines):
+#   podman build -f Containerfile.node -t agentux-node .
+#   podman build -f Containerfile.node --build-arg HARNESSES=claude-code,codex -t agentux-node:claude-codex .
+#
+# HARNESSES accepts: none (default), all, or a comma-separated subset of
+# claude-code,codex,opencode. antigravity is excluded because it is not
+# supported under `agents.isolation: required` (ADR 0024).
+
+ARG BASE_IMAGE=registry.fedoraproject.org/fedora:44
+
+FROM ${BASE_IMAGE} AS build
+WORKDIR /src
+RUN dnf -y install --setopt=install_weak_deps=False \
+        git rustup gcc jq \
+    && dnf clean all
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN rustup-init -y --profile minimal --default-toolchain none --no-modify-path \
+    && export PATH="/root/.cargo/bin:${PATH}" \
+    && (rustup show active-toolchain || rustup toolchain install) \
+    && cargo build --release --locked --bin aux --bin agentuxd \
+    && install -m 0755 target/release/aux target/release/agentuxd /usr/local/bin/
+
+FROM ${BASE_IMAGE}
+# Selectable harnesses: none | all | comma-separated (claude-code,codex,opencode)
+ARG HARNESSES=none
+# Exact pinned ACP adapters from crates/agentux-harness/src/spec.rs.
+ARG CLAUDE_ACP_PKG=@agentclientprotocol/claude-agent-acp@0.85.1
+ARG CODEX_ACP_PKG=@agentclientprotocol/codex-acp@2.1.1
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        git gh ripgrep jq ca-certificates bubblewrap passt findutils procps-ng shadow-utils \
+    && groupadd --system --gid 10002 agentux \
+    && useradd --system --uid 10002 --gid 10002 --home-dir /var/lib/agentux-node --shell /usr/sbin/nologin agentux \
+    && install -d -m 0700 -o 10002 -g 10002 /var/lib/agentux-node \
+    && install -d -m 0755 /etc/agentux /usr/local/libexec/agentux-node /run/agentux-credentials \
+    && case ",${HARNESSES}," in \
+        *,none,*|",all,"*) ;; \
+    esac \
+    && need_node=0 \
+    && pkgs="" \
+    && case ",${HARNESSES}," in \
+        *,all,*) need_node=1; pkgs="${CLAUDE_ACP_PKG} ${CODEX_ACP_PKG}" ;; \
+        *) \
+            case ",${HARNESSES}," in *,claude-code,*) need_node=1; pkgs="${pkgs} ${CLAUDE_ACP_PKG}" ;; esac; \
+            case ",${HARNESSES}," in *,codex,*) need_node=1; pkgs="${pkgs} ${CODEX_ACP_PKG}" ;; esac; \
+            ;; \
+    esac \
+    && if [ "${need_node}" -eq 1 ]; then \
+        dnf -y install --setopt=install_weak_deps=False nodejs npm \
+        && install -d -m 0755 -o 0 -g 0 /opt/agentux/acp \
+        && npm install --prefix /opt/agentux/acp --no-audit --no-fund --ignore-scripts ${pkgs} \
+        && chmod -R a+rX,go-w /opt/agentux/acp \
+        && npm cache clean --force; \
+    fi \
+    && rpm -e --nodeps shadow-utils \
+    && dnf clean all
+
+COPY --from=build /usr/local/bin/aux /usr/local/bin/agentuxd /usr/local/bin/
+COPY --chmod=0755 deploy/node/entrypoint.sh deploy/node/healthcheck.sh /usr/local/libexec/agentux-node/
+COPY --chmod=0644 deploy/node/node-policy.yaml /etc/agentux/node-policy.yaml
+
+ENV AGENTUX_NODE_STATE_DIR=/var/lib/agentux-node \
+    CREDENTIALS_DIRECTORY=/run/agentux-credentials \
+    PATH="/opt/agentux/acp/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"
+
+USER 10002:10002
+WORKDIR /var/lib/agentux-node
+
+HEALTHCHECK --interval=15s --timeout=5s --retries=3 \
+    CMD ["/usr/local/libexec/agentux-node/healthcheck.sh"]
+
+ENTRYPOINT ["/usr/local/libexec/agentux-node/entrypoint.sh"]

@@ -30,7 +30,7 @@ pub const SYSTEM_POLICY: &str = agentux_config::NODE_POLICY;
 pub use auxp::policy::{DEFAULTS, Decision};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy(BTreeMap<String, Decision>, Option<PathBuf>);
+pub struct Policy(BTreeMap<String, Decision>, Option<PathBuf>, Vec<String>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,8 @@ struct File {
     #[serde(default)]
     #[allow(dead_code)]
     agents: agentux_config::NodeAgents,
+    #[serde(default, alias = "repositoryAllowlist")]
+    repository_allowlist: Vec<String>,
 }
 
 impl Default for Policy {
@@ -47,6 +49,7 @@ impl Default for Policy {
         Self(
             DEFAULTS.iter().map(|(m, d)| (m.to_string(), *d)).collect(),
             agentux_config::organization::file(),
+            Vec::new(),
         )
     }
 }
@@ -77,7 +80,45 @@ impl Policy {
             }
             policy.0.insert(method, decision);
         }
+        for entry in file.repository_allowlist {
+            let trimmed = entry.trim();
+            if trimmed.is_empty()
+                || trimmed.contains("..")
+                || trimmed.chars().any(|c| c.is_control())
+            {
+                return Err(format!("invalid repository_allowlist entry `{entry}`"));
+            }
+            policy.2.push(trimmed.to_string());
+        }
         Ok(policy)
+    }
+
+    /// Whether `repository` is permitted by `repository_allowlist`. An empty
+    /// allowlist permits any repository (default behavior).
+    pub fn allows_repository(&self, repository: &str) -> bool {
+        if self.2.is_empty() {
+            return true;
+        }
+        let url = repository.trim();
+        if url.is_empty() || url.contains("..") || url.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        self.2.iter().any(|prefix| {
+            if prefix.ends_with('/') || prefix.ends_with(':') {
+                url.starts_with(prefix.as_str())
+            } else {
+                match url.strip_prefix(prefix.as_str()) {
+                    Some("" | ".git") => true,
+                    Some(rest) => rest.starts_with('/') || rest.starts_with(".git/"),
+                    None => false,
+                }
+            }
+        })
+    }
+
+    /// Configured repository URL allowlist prefixes (empty means unrestricted).
+    pub fn repository_allowlist(&self) -> &[String] {
+        &self.2
     }
 
     pub fn decide(&self, method: &str) -> Decision {
@@ -250,5 +291,31 @@ mod tests {
         let unreadable = local.confirming_everything();
         assert_eq!(unreadable.decide("harness.list"), Decision::Confirm);
         assert_eq!(unreadable.decide("limits.clear"), Decision::Deny);
+    }
+
+    #[test]
+    fn repository_allowlist_enforces_prefix_boundaries_and_rejects_traversal() {
+        let unrestricted = Policy::default();
+        assert!(unrestricted.allows_repository("https://github.com/any/repo.git"));
+
+        let policy = Policy::parse(
+            "repository_allowlist:\n  - https://github.com/acme/\n  - https://gitlab.example.org/core\n",
+        )
+        .unwrap();
+        assert!(policy.allows_repository("https://github.com/acme/app.git"));
+        assert!(policy.allows_repository("https://gitlab.example.org/core"));
+        assert!(policy.allows_repository("https://gitlab.example.org/core.git"));
+        assert!(policy.allows_repository("https://gitlab.example.org/core/service.git"));
+        assert!(!policy.allows_repository("https://github.com/acme-evil/app.git"));
+        assert!(!policy.allows_repository("https://gitlab.example.org/core-evil/service.git"));
+        assert!(!policy.allows_repository("https://github.com/acme/../other/app.git"));
+        assert!(!policy.allows_repository("https://example.org/acme/app.git"));
+
+        let camel = Policy::parse("repositoryAllowlist:\n  - https://github.com/org/\n").unwrap();
+        assert!(camel.allows_repository("https://github.com/org/repo"));
+        assert!(!camel.allows_repository("https://github.com/other/repo"));
+
+        assert!(Policy::parse("repository_allowlist:\n  - \"\"\n").is_err());
+        assert!(Policy::parse("repository_allowlist:\n  - https://github.com/a/../b\n").is_err());
     }
 }

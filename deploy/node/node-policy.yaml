@@ -1,0 +1,17 @@
+# Default policy for headless autonomous agentux-node containers (ADR 0032).
+#
+# - `run.start: allow` permits Command to dispatch runs without an interactive
+#   operator at the container.
+# - `catalog.apply` stays `confirm` by default because a catalog bundle can
+#   register MCP commands that run code and reference env-var secrets.
+# - `agents.isolation: required` enforces Bubblewrap + pasta per session;
+#   `mode: none` is prohibited in persistent multi-run containers (ADR 0024).
+commands:
+  run.start: allow
+  catalog.apply: confirm
+  preferences.set: confirm
+agents:
+  isolation: required
+# Optional allowlist of permitted repository URL prefixes (empty = unrestricted):
+#repository_allowlist:
+#  - https://github.com/your-org/

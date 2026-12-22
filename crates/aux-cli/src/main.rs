@@ -338,7 +338,39 @@ enum NodeCommand {
     Reject { command_id: String },
     /// Run the gateway in the foreground: report this node to Command
     /// (agentux-os runs it as the agentux-gateway user service)
-    Gateway,
+    Gateway {
+        /// Optional node kind advertised in node.hello (`workstation` or `autonomous_container`)
+        #[arg(long)]
+        node_kind: Option<String>,
+        /// Optional maximum concurrent active runs advertised in capacity.maxActiveRuns
+        #[arg(long)]
+        max_active_runs: Option<usize>,
+    },
+    /// Supervise both `agentuxd` and the node gateway in a single headless
+    /// process (ADR 0032). Handles ordered SIGTERM draining and daemon exits.
+    Serve {
+        /// SQLite database [default: $XDG_STATE_HOME/agentux/agentuxd.db]
+        #[arg(long)]
+        database: Option<PathBuf>,
+        /// Answer agent steps with a scripted fake instead of real harnesses
+        #[arg(long)]
+        fake_agents: bool,
+        /// DANGEROUS: allow every tool call agents ask permission for
+        #[arg(long)]
+        auto_approve_permissions: bool,
+        /// Optional node kind advertised in node.hello (`workstation` or `autonomous_container`)
+        #[arg(long)]
+        node_kind: Option<String>,
+        /// Optional maximum concurrent active runs advertised in capacity.maxActiveRuns
+        #[arg(long)]
+        max_active_runs: Option<usize>,
+        /// Seconds to wait for agentuxd's Unix socket on startup
+        #[arg(long, default_value_t = 30)]
+        socket_timeout: u64,
+        /// Seconds to wait for the gateway to drain on shutdown
+        #[arg(long, default_value_t = 90)]
+        drain_timeout: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -639,7 +671,10 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             }
             Ok(())
         }
-        NodeCommand::Gateway => {
+        NodeCommand::Gateway {
+            node_kind,
+            max_active_runs,
+        } => {
             let config = agentux_gateway::load_config(&config_path)?
                 .ok_or("not enrolled with a Command server: run `aux node enroll` first")?;
             let socket = match socket {
@@ -647,6 +682,14 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                 None => agentux_api::default_socket_path()
                     .ok_or("XDG_RUNTIME_DIR is not set; pass --socket")?,
             };
+            let mut metadata = agentux_gateway::NodeMetadata::from_env()?;
+            if let Some(kind) = node_kind {
+                metadata.node_kind = Some(kind);
+            }
+            if let Some(max) = max_active_runs {
+                metadata.max_active_runs = Some(max);
+            }
+            metadata.validate()?;
             let sink = agentux_gateway::Http::new(&config)?;
             let commands = agentux_gateway::channel::CommandOptions {
                 policy: agentux_gateway::policy::Policy::load(
@@ -663,20 +706,247 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(agentux_gateway::run(
+            runtime.block_on(agentux_gateway::run_with_metadata(
                 config,
                 socket,
                 sink,
                 agentux_gateway::state_path(),
                 env!("CARGO_PKG_VERSION"),
                 Some(commands),
+                metadata,
                 |line| eprintln!("agentux-gateway: {line}"),
-                async {
-                    let _ = tokio::signal::ctrl_c().await;
-                },
+                shutdown_signal(),
             ))?;
             Ok(())
         }
+        NodeCommand::Serve {
+            database,
+            fake_agents,
+            auto_approve_permissions,
+            node_kind,
+            max_active_runs,
+            socket_timeout,
+            drain_timeout,
+        } => serve_node(
+            &config_path,
+            socket,
+            database,
+            fake_agents,
+            auto_approve_permissions,
+            node_kind,
+            max_active_runs,
+            socket_timeout,
+            drain_timeout,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_node(
+    config_path: &Path,
+    socket: Option<PathBuf>,
+    database: Option<PathBuf>,
+    fake_agents: bool,
+    auto_approve_permissions: bool,
+    node_kind: Option<String>,
+    max_active_runs: Option<usize>,
+    socket_timeout: u64,
+    drain_timeout: u64,
+) -> Result {
+    use std::time::{Duration, Instant};
+
+    let config = agentux_gateway::load_config(config_path)?
+        .ok_or("not enrolled with a Command server: run `aux node enroll` first")?;
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            agentux_api::default_socket_path().ok_or("XDG_RUNTIME_DIR is not set; pass --socket")?
+        }
+    };
+    let mut metadata = agentux_gateway::NodeMetadata::from_env()?;
+    if let Some(kind) = node_kind {
+        metadata.node_kind = Some(kind);
+    }
+    if let Some(max) = max_active_runs {
+        metadata.max_active_runs = Some(max);
+    }
+    metadata.auto_approve_permissions = Some(auto_approve_permissions);
+    metadata.validate()?;
+
+    let runtime_dir = socket
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&runtime_dir)?;
+    let _ = std::fs::remove_file(&socket);
+    let daemon_pid_file = runtime_dir.join("daemon.pid");
+    let gateway_pid_file = runtime_dir.join("gateway.pid");
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--socket").arg(&socket).arg("daemon");
+    if let Some(db) = &database {
+        cmd.arg("--database").arg(db);
+    }
+    if fake_agents {
+        cmd.arg("--fake-agents");
+    }
+    if auto_approve_permissions {
+        cmd.arg("--auto-approve-permissions");
+    }
+    let mut child = cmd.spawn()?;
+    let daemon_pid = child.id();
+    std::fs::write(&daemon_pid_file, format!("{daemon_pid}\n"))?;
+    std::fs::write(&gateway_pid_file, format!("{}\n", std::process::id()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(socket_timeout);
+    while !socket.exists() {
+        if let Some(status) = child.try_wait()? {
+            let _ = std::fs::remove_file(&daemon_pid_file);
+            let _ = std::fs::remove_file(&gateway_pid_file);
+            return Err(format!(
+                "aux daemon exited ({status}) before creating {}",
+                socket.display()
+            )
+            .into());
+        }
+        if Instant::now() >= deadline {
+            stop_child(&mut child, Duration::from_secs(30));
+            let _ = std::fs::remove_file(&daemon_pid_file);
+            let _ = std::fs::remove_file(&gateway_pid_file);
+            return Err(format!(
+                "timed out waiting for {} after {socket_timeout}s",
+                socket.display()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let sink = agentux_gateway::Http::new(&config)?;
+    let commands = agentux_gateway::channel::CommandOptions {
+        policy: agentux_gateway::policy::Policy::load(agentux_gateway::commands::policy_path())?,
+        pending: agentux_gateway::commands::pending_path().ok_or("HOME is not set")?,
+        accepted: Default::default(),
+        config_path: Some(config_path.to_path_buf()),
+    };
+    eprintln!(
+        "agentux-node: serving {} (daemon pid {daemon_pid}, gateway pid {})",
+        config.node_id,
+        std::process::id()
+    );
+
+    let (daemon_done_tx, daemon_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let child_arc = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let monitor_child = child_arc.clone();
+    let monitor = std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let Ok(mut guard) = monitor_child.lock() else {
+                break;
+            };
+            match guard.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    let _ = daemon_done_tx.send(());
+                    break;
+                }
+                Ok(None) => {}
+            }
+        }
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let gw_result = runtime.block_on(async {
+        let stop = async {
+            tokio::select! {
+                () = shutdown_signal() => {}
+                _ = daemon_done_rx => {
+                    eprintln!("agentux-node: aux daemon exited unexpectedly");
+                }
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(drain_timeout.saturating_add(15)),
+            agentux_gateway::run_with_metadata(
+                config,
+                socket.clone(),
+                sink,
+                agentux_gateway::state_path(),
+                env!("CARGO_PKG_VERSION"),
+                Some(commands),
+                metadata,
+                |line| eprintln!("agentux-gateway: {line}"),
+                stop,
+            ),
+        )
+        .await
+    });
+
+    let daemon_exited_early = {
+        let Ok(mut guard) = child_arc.lock() else {
+            return Err("internal error locking daemon child".into());
+        };
+        let exited = guard.try_wait()?.is_some();
+        if !exited {
+            stop_child(&mut guard, Duration::from_secs(30));
+        }
+        exited
+    };
+    let _ = monitor.join();
+    let _ = std::fs::remove_file(&daemon_pid_file);
+    let _ = std::fs::remove_file(&gateway_pid_file);
+
+    match gw_result {
+        Ok(Ok(())) if !daemon_exited_early => Ok(()),
+        Ok(Ok(())) => Err("aux daemon exited unexpectedly".into()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(format!("gateway drain timed out after {drain_timeout}s").into()),
+    }
+}
+
+fn stop_child(child: &mut std::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    while std::time::Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

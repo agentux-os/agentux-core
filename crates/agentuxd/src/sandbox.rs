@@ -86,7 +86,7 @@ impl Profile {
             format!("{harness} is not supported in the agent sandbox yet (its credential paths are not verified)")
         })?;
         let own = crate::secrets::variables(harness);
-        let other_keys = crate::secrets::VARIABLES
+        let other_keys = crate::secrets::ALL_VARIABLES
             .iter()
             .filter(|var| !own.contains(var))
             .map(|var| var.to_string())
@@ -653,6 +653,49 @@ mod tests {
         ] {
             assert!(allowed(&home, refused).is_err(), "{refused} was allowed");
         }
+    }
+
+    #[test]
+    fn claude_oauth_token_is_stripped_from_other_harnesses() {
+        let claude = Profile::new(
+            "claude-code",
+            AgentNetwork::None,
+            Path::new("/h"),
+            Path::new("/w"),
+        )
+        .unwrap();
+        let codex = Profile::new(
+            "codex",
+            AgentNetwork::None,
+            Path::new("/h"),
+            Path::new("/w"),
+        )
+        .unwrap();
+        let opencode = Profile::new(
+            "opencode",
+            AgentNetwork::None,
+            Path::new("/h"),
+            Path::new("/w"),
+        )
+        .unwrap();
+        assert!(
+            !claude
+                .other_keys
+                .iter()
+                .any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        assert!(
+            codex
+                .other_keys
+                .iter()
+                .any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        assert!(
+            opencode
+                .other_keys
+                .iter()
+                .any(|k| k == "CLAUDE_CODE_OAUTH_TOKEN")
+        );
     }
 
     #[test]
