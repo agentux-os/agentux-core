@@ -43,12 +43,12 @@ jobs:
           podman run --rm --entrypoint aux "$IMAGE" node serve --help | grep -q -- '--drain-until-idle'
 
           # Entrypoint must refuse env-var token delivery.
-          if podman run --rm -e AGENTUX_NODE_TOKEN=auxe2_bad "$IMAGE" 2>&1 | grep -q 'forbidden'; then
-            echo "ok: AGENTUX_NODE_TOKEN rejected"
-          else
-            echo "::error::entrypoint did not reject AGENTUX_NODE_TOKEN"
+          if out="$(podman run --rm -e AGENTUX_NODE_TOKEN=auxe2_bad "$IMAGE" 2>&1)"; then
+            echo "::error::entrypoint unexpectedly succeeded with AGENTUX_NODE_TOKEN: $out"
             exit 1
           fi
+          grep -q 'forbidden' <<<"$out" || { echo "::error::unexpected error for AGENTUX_NODE_TOKEN: $out"; exit 1; }
+          echo "ok: AGENTUX_NODE_TOKEN rejected"
 
           # Entrypoint must refuse unanchored auxe1_ tokens by default.
           tmp="$(mktemp -d)"
@@ -56,16 +56,16 @@ jobs:
           chmod 0755 "$tmp"
           printf 'auxe1_cmd-0123456789abcdef_secret\n' > "$tmp/token"
           chmod 0644 "$tmp/token"
-          if podman run --rm \
+          if out="$(podman run --rm \
               -e AGENTUX_COMMAND_URL=https://command.example.invalid \
               -e AGENTUX_NODE_TOKEN_FILE=/run/secrets/tok \
               -v "$tmp/token:/run/secrets/tok:ro" \
-              "$IMAGE" 2>&1 | grep -q 'non-auxe2_'; then
-            echo "ok: auxe1_ token rejected by default"
-          else
-            echo "::error::entrypoint did not reject auxe1_ token"
+              "$IMAGE" 2>&1)"; then
+            echo "::error::entrypoint unexpectedly succeeded with auxe1_ token: $out"
             exit 1
           fi
+          grep -q 'non-auxe2_' <<<"$out" || { echo "::error::unexpected error for auxe1_ token: $out"; exit 1; }
+          echo "ok: auxe1_ token rejected by default"
 
       - name: Verify nested Bubblewrap availability (no --privileged)
         run: |
