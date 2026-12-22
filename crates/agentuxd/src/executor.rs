@@ -12,6 +12,8 @@ use std::time::Duration;
 use agentux_api::{PullRequest, SessionEvent, SessionState, StepKind, ToolKind};
 use agentux_harness::McpServer;
 
+use crate::run_git::RunGit;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Everything an agent step needs to know.
@@ -61,7 +63,7 @@ pub struct PullRequestTask {
     pub run_id: String,
     pub title: String,
     pub branch: String,
-    pub worktree: PathBuf,
+    pub git: RunGit,
     pub draft: bool,
     pub prompt: Option<String>,
     pub issue: Option<u64>,

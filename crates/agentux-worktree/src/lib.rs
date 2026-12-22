@@ -165,7 +165,8 @@ fn parse_porcelain(output: &str) -> Vec<Worktree> {
         .collect()
 }
 
-/// Runs `git -C <dir> <args>` and returns its stdout.
+/// Runs `git -C <dir> <args>` and returns its stdout. No hooks: a relative
+/// `core.hooksPath` would run them from a worktree an agent wrote (ADR 0024).
 fn git<I, S>(dir: &Path, args: I) -> Result<String, Error>
 where
     I: IntoIterator<Item = S>,
@@ -175,6 +176,12 @@ where
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .args(&args)
         .output()
         .map_err(Error::Io)?;

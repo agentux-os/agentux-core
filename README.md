@@ -172,7 +172,7 @@ A sandboxed session sees:
 - **The system** read-only, and a private `/tmp` and `/run`.
 - **An empty home**, holding only:
   - the run's worktree;
-  - the repository's git directory, with `hooks/` and `config` read-only;
+  - the repository's git directory, read-only except for objects, refs, logs and the run's own worktree entry (deleting a branch or adding a submodule therefore fails in the sandbox); the worktree's `.git` file is read-only too;
   - its harness's own sandbox state in `~/.local/share/agentux/sandbox/state/<harness>/`, with the CLI pointed there (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, XDG directories), so the host's CLI settings, hooks and MCP configuration are neither seen nor changed;
   - the one credential file it shares with the host (Claude Code's `.credentials.json`, Codex's `auth.json`, OpenCode's `auth.json`);
   - its install;
@@ -192,7 +192,7 @@ It never sees the daemon's control socket, `/run/user` (D-Bus, keyring, SSH agen
 - is the home or `/`;
 - is, contains or is inside a credential or harness-state location (`~/.ssh`, `~/.gnupg`, keyrings, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.docker`, browser profiles, `~/.claude`, `~/.codex`, …).
 
-**Hooks in the worktree.** The run's log warns when the repository's `core.hooksPath` points into the worktree, where the agent can edit the hooks.
+**Hooks in the worktree.** The run's log warns when the repository's `core.hooksPath` points into the worktree, where the agent can edit the hooks. The daemon's own commits and pushes run no hooks, in sandboxed runs or not: checks belong in a `gate` step. With Git LFS, whose `pre-push` hook uploads the files, run `git lfs push` yourself.
 
 **Failures.** A missing `bwrap` or `pasta` fails the session instead of running it unconfined. The TUI handoff opens in the same sandbox. Antigravity isn't supported in the sandbox until its paths are verified.
 

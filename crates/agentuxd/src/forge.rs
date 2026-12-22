@@ -3,7 +3,6 @@
 //! without a GitHub `origin`, or machines without an authenticated `gh`, get
 //! no pull request; the branch stays for the human.
 
-use std::path::Path;
 use std::process::Stdio;
 
 use agentux_api::PullRequest;
@@ -12,13 +11,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::executor::{PullRequestOutcome, PullRequestTask};
+use crate::run_git::RunGit;
 
 /// Keep pull request bodies well under GitHub's 65536-character limit.
 const MAX_SECTION: usize = 20_000;
 
 pub async fn open_pull_request(task: &PullRequestTask) -> Result<PullRequestOutcome, String> {
-    let dir = &task.worktree;
-    let remote = match output(dir, "git", &["remote", "get-url", "origin"], None).await {
+    let git = &task.git;
+    let remote = match output(git, "git", &["remote", "get-url", "origin"], None).await {
         Ok(url) => url.trim().to_string(),
         Err(_) => return Ok(skip("the project has no `origin` remote")),
     };
@@ -26,7 +26,7 @@ pub async fn open_pull_request(task: &PullRequestTask) -> Result<PullRequestOutc
         return Ok(skip(&format!("origin ({remote}) is not on GitHub")));
     }
     match output(
-        dir,
+        git,
         "gh",
         &["auth", "status", "--hostname", "github.com"],
         None,
@@ -43,7 +43,7 @@ pub async fn open_pull_request(task: &PullRequestTask) -> Result<PullRequestOutc
     }
 
     output(
-        dir,
+        git,
         "git",
         &["push", "--set-upstream", "origin", &task.branch],
         None,
@@ -53,7 +53,7 @@ pub async fn open_pull_request(task: &PullRequestTask) -> Result<PullRequestOutc
 
     // Idempotent: a pull request already open for the branch is reused.
     let existing = output(
-        dir,
+        git,
         "gh",
         &[
             "pr",
@@ -95,7 +95,7 @@ pub async fn open_pull_request(task: &PullRequestTask) -> Result<PullRequestOutc
     if task.draft {
         args.push("--draft");
     }
-    let created = output(dir, "gh", &args, Some(&body))
+    let created = output(git, "gh", &args, Some(&body))
         .await
         .map_err(|e| format!("gh pr create failed: {e}"))?;
     let url = created
@@ -187,16 +187,22 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// Runs a command in `dir` without a terminal and returns its stdout.
+/// Runs `git` or `gh` for the run without a terminal and returns its stdout.
 async fn output(
-    dir: &Path,
+    git: &RunGit,
     program: &str,
     args: &[&str],
     stdin: Option<&str>,
 ) -> Result<String, Failure> {
-    let mut child = Command::new(program)
+    let mut command = if program == "git" {
+        Command::from(git.command())
+    } else {
+        let mut command = Command::new(program);
+        command.envs(git.gh_env()).current_dir(&git.common_dir);
+        command
+    };
+    let mut child = command
         .args(args)
-        .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(if stdin.is_some() {
@@ -231,8 +237,6 @@ async fn output(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -272,7 +276,11 @@ mod tests {
             run_id: "3f9a0c12".into(),
             title: "Add health".into(),
             branch: "aux/3f9a0c12".into(),
-            worktree: PathBuf::from("/tmp"),
+            git: RunGit {
+                common_dir: "/tmp/.git".into(),
+                git_dir: "/tmp/.git/worktrees/3f9a0c12".into(),
+                worktree: "/tmp".into(),
+            },
             draft: false,
             prompt: Some("Add a health endpoint".into()),
             issue: Some(5),
