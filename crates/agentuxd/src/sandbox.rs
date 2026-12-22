@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use agentux_config::AgentNetwork;
+
+use crate::run_git::RunGit;
 use agentux_harness::HarnessSandbox;
 
 /// Where the sandboxes' own state lives, under `$HOME`.
@@ -60,8 +62,8 @@ pub struct Profile {
     pub network: AgentNetwork,
     pub home: PathBuf,
     pub worktree: PathBuf,
-    /// The repository's git directory (`git rev-parse --git-common-dir`).
-    pub git_dir: Option<PathBuf>,
+    /// The run's repository.
+    pub git: Option<RunGit>,
     /// The session's bus socket, when it has the bus.
     pub bus_socket: Option<PathBuf>,
     /// `(name, email)` for commits, from the host's configuration.
@@ -96,7 +98,7 @@ impl Profile {
             network,
             home: home.to_path_buf(),
             worktree: worktree.to_path_buf(),
-            git_dir: None,
+            git: None,
             bus_socket: None,
             git_identity: None,
             other_keys,
@@ -131,8 +133,8 @@ impl Profile {
             .then(|| (host, self.state_dir().join(inside)))
     }
 
-    /// Creates the state directory, the npm cache, and an empty file where
-    /// the credential is mounted.
+    /// Creates the state directory, the npm cache, an empty file where the
+    /// credential is mounted, and what [`git_mounts`] needs to exist.
     pub fn prepare(&self) -> io::Result<()> {
         let state = self.state_dir();
         for dir in self.sandbox.state_dirs {
@@ -143,6 +145,15 @@ impl Profile {
             })?;
         }
         fs::create_dir_all(self.npm_cache())?;
+        if let Some(git) = &self.git {
+            fs::create_dir_all(git.common_dir.join("logs"))?;
+            // Git reads it when `extensions.worktreeConfig` is set. A missing
+            // file could be created in the sandbox.
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(git.git_dir.join("config.worktree"))?;
+        }
         if let Some((_, inside)) = self.credential() {
             if let Some(parent) = inside.parent() {
                 fs::create_dir_all(parent)?;
@@ -193,14 +204,8 @@ impl Profile {
 
         bind(&mut bwrap, "--tmpfs", &self.home, &self.home);
         bind(&mut bwrap, "--bind", &self.worktree, &self.worktree);
-        if let Some(git) = &self.git_dir {
-            bind(&mut bwrap, "--bind", git, git);
-            for part in ["hooks", "config"] {
-                let path = git.join(part);
-                if path.exists() {
-                    bind(&mut bwrap, "--ro-bind", &path, &path);
-                }
-            }
+        if let Some(git) = &self.git {
+            git_mounts(git, &mut bwrap);
         }
         let state = self.state_dir();
         bind(&mut bwrap, "--bind", &state, &state);
@@ -454,13 +459,39 @@ fn allowed(home: &Path, entry: &str) -> Result<PathBuf, String> {
     Ok(real)
 }
 
+/// The run's repository: read-only, except what commits, branches and rebases
+/// write. Anything else there could make git on the host run commands of the
+/// agent's: configuration, hooks, submodules' git directories, and the files
+/// that say where the repository is (`.git`, `commondir`, `gitdir`), present
+/// or not.
+fn git_mounts(git: &RunGit, bwrap: &mut Vec<String>) {
+    let pointer = git.worktree.join(".git");
+    bind(bwrap, "--ro-bind", &pointer, &pointer);
+    bind(bwrap, "--ro-bind", &git.common_dir, &git.common_dir);
+    for part in ["objects", "refs", "logs", "reftable", "lfs"] {
+        let path = git.common_dir.join(part);
+        if path.exists() {
+            bind(bwrap, "--bind", &path, &path);
+        }
+    }
+    // A mount point can't be renamed, so neither can the worktree's entry.
+    bind(bwrap, "--bind", &git.git_dir, &git.git_dir);
+    for part in ["commondir", "gitdir", "config.worktree"] {
+        let path = git.git_dir.join(part);
+        bind(bwrap, "--ro-bind", &path, &path);
+    }
+}
+
 /// A warning when the repository runs hooks from its worktree
 /// (`core.hooksPath` inside it): the agent can edit them, and a person who
 /// commits in that worktree on the host would run them (ADR 0024).
-pub fn hooks_warning(worktree: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
+pub fn hooks_warning(git: &RunGit) -> Option<String> {
+    let worktree = &git.worktree;
+    // Without the environment's `core.hooksPath`, which turns hooks off for
+    // agentuxd's own commands.
+    let out = git
+        .command()
+        .env("GIT_CONFIG_COUNT", "0")
         .args(["config", "--get", "core.hooksPath"])
         .output()
         .ok()?;
@@ -483,31 +514,12 @@ pub fn hooks_warning(worktree: &Path) -> Option<String> {
     })
 }
 
-/// The repository's git directory for `worktree`.
-pub fn git_dir(worktree: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    let path = PathBuf::from(text.trim());
-    (out.status.success() && path.is_dir()).then_some(path)
-}
-
 /// `user.name` and `user.email` as git on the host sees them for
-/// `worktree`.
-pub fn git_identity(worktree: &Path) -> Option<(String, String)> {
+/// the run.
+pub fn git_identity(git: &RunGit) -> Option<(String, String)> {
     let get = |key: &str| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["config", "--get", key])
-            .output()
-            .ok()?;
-        let value = String::from_utf8(out.stdout).ok()?.trim().to_string();
-        (out.status.success() && !value.is_empty()).then_some(value)
+        let value = git.run(&["config", "--get", key]).ok()?.trim().to_string();
+        (!value.is_empty()).then_some(value)
     };
     Some((get("user.name")?, get("user.email")?))
 }
@@ -530,7 +542,11 @@ mod tests {
             Path::new("/home/ana/src/app/.agentux/run-1"),
         )
         .unwrap();
-        p.git_dir = Some(PathBuf::from("/home/ana/src/app/.git"));
+        p.git = Some(RunGit {
+            common_dir: "/home/ana/src/app/.git".into(),
+            git_dir: "/home/ana/src/app/.git/worktrees/run-1".into(),
+            worktree: p.worktree.clone(),
+        });
         p.bus_socket = Some(PathBuf::from("/run/user/1000/agentux/bus/s1.sock"));
         p.git_identity = Some(("Ana".into(), "ana@example.com".into()));
         p
@@ -568,7 +584,11 @@ mod tests {
         let wt = "/home/ana/src/app/.agentux/run-1";
         assert!(has(&args, &["--bind", wt, wt]));
         let git = "/home/ana/src/app/.git";
-        assert!(has(&args, &["--bind", git, git]));
+        assert!(has(&args, &["--ro-bind", git, git]));
+        let pointer = "/home/ana/src/app/.agentux/run-1/.git";
+        assert!(has(&args, &["--ro-bind", pointer, pointer]));
+        let entry = "/home/ana/src/app/.git/worktrees/run-1";
+        assert!(has(&args, &["--bind", entry, entry]));
         let state = "/home/ana/.local/share/agentux/sandbox/state/codex";
         assert!(has(&args, &["--bind", state, state]));
         assert!(has(&args, &["--setenv", "CODEX_HOME", state]));

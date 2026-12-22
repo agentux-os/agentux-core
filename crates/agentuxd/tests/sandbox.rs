@@ -12,6 +12,7 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use agentux_config::AgentNetwork;
+use agentuxd::run_git::RunGit;
 use agentuxd::sandbox::Profile;
 
 /// Whether `network` can be sandboxed here; panics when it can't and CI
@@ -59,7 +60,7 @@ struct Setup {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     worktree: PathBuf,
-    git_dir: PathBuf,
+    git: RunGit,
 }
 
 fn setup() -> Setup {
@@ -102,18 +103,18 @@ fn setup() -> Setup {
             worktree.to_str().unwrap(),
         ],
     );
-    let git_dir = agentuxd::sandbox::git_dir(&worktree).expect("the worktree's git directory");
+    let git = RunGit::open(&repo, &worktree).expect("the run's repository");
     Setup {
         _tmp: tmp,
         home,
         worktree,
-        git_dir,
+        git,
     }
 }
 
 fn profile(s: &Setup, network: AgentNetwork) -> Profile {
     let mut p = Profile::new("codex", network, &s.home, &s.worktree).unwrap();
-    p.git_dir = Some(s.git_dir.clone());
+    p.git = Some(s.git.clone());
     p.git_identity = Some(("Ana Agent".into(), "ana@agentux.invalid".into()));
     p.prepare().unwrap();
     p
@@ -190,7 +191,7 @@ fn git_hooks_and_config_are_read_only_and_commits_carry_the_identity() {
     }
     let s = setup();
     let p = profile(&s, AgentNetwork::None);
-    let git = s.git_dir.display();
+    let git = s.git.common_dir.display();
     let out = run(
         &p,
         &format!("echo 'touch /tmp/pwned' > {git}/hooks/pre-commit && echo hook-written"),
@@ -216,6 +217,57 @@ fn git_hooks_and_config_are_read_only_and_commits_carry_the_identity() {
         String::from_utf8_lossy(&author.stdout).trim(),
         "Ana Agent <ana@agentux.invalid> N"
     );
+}
+
+/// What would let a session choose the configuration git on the host reads.
+#[test]
+fn a_session_cannot_redirect_the_repository() {
+    if !available(AgentNetwork::None) {
+        return;
+    }
+    let s = setup();
+    let p = profile(&s, AgentNetwork::None);
+    let wt = s.worktree.display();
+    let common = s.git.common_dir.display();
+    let entry = s.git.git_dir.display();
+    for script in [
+        format!("echo x > {wt}/.git"),
+        format!("rm -f {wt}/.git"),
+        format!("mv {wt}/.git {wt}/moved"),
+        format!("echo x > {entry}/commondir"),
+        format!("rm -f {entry}/commondir"),
+        format!("echo x > {entry}/gitdir"),
+        format!("echo x > {entry}/config.worktree"),
+        format!("mv {entry} {entry}-moved"),
+        format!("mv {common}/worktrees {common}/moved"),
+        format!("echo x > {common}/commondir"),
+        format!("echo x > {common}/config.worktree"),
+        format!("mkdir {common}/modules"),
+    ] {
+        let out = run(&p, &script);
+        assert!(!out.status.success(), "allowed: {script}");
+    }
+    assert_eq!(
+        RunGit::open(s.git.common_dir.parent().unwrap(), &s.worktree).unwrap(),
+        s.git
+    );
+}
+
+#[test]
+fn everyday_git_works_in_the_sandbox() {
+    if !available(AgentNetwork::None) {
+        return;
+    }
+    let s = setup();
+    let p = profile(&s, AgentNetwork::None);
+    ok(&run(
+        &p,
+        "set -e; echo a > a; git add -A; git commit --quiet -m a; \
+         echo b > b; git add -A; git commit --quiet -m b; git commit --quiet --amend -m c; \
+         git rebase --quiet --force-rebase HEAD~1; \
+         echo z >> a; git stash --quiet; git stash pop --quiet; \
+         git branch other; git tag v1; git reset --quiet --hard HEAD",
+    ));
 }
 
 #[test]

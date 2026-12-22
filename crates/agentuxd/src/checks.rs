@@ -125,6 +125,13 @@ fn podman_args(worktree: &Path, container: &Container, command: &str) -> Vec<OsS
     }
     args.push("--volume".into());
     args.push(volume(worktree, "Z"));
+    // It says which repository, so which configuration, git on the host uses
+    // here: not the check's to change.
+    let pointer = worktree.join(".git");
+    if pointer.is_file() {
+        args.push("--volume".into());
+        args.push(volume(&pointer, "ro"));
+    }
     if let Some(git_dir) = &container.git_dir {
         args.push("--volume".into());
         args.push(volume(git_dir, "ro,z"));

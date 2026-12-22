@@ -45,6 +45,7 @@ use crate::executor::{
 };
 use crate::limits;
 use crate::notify::Notifier;
+use crate::run_git::RunGit;
 use crate::terminal::Terminals;
 use crate::{prefs, quota};
 
@@ -1609,6 +1610,19 @@ impl Engine {
         }
     }
 
+    /// The run's worktree and repository, for git on the host.
+    async fn run_git(&self, record: &RunRecord) -> std::result::Result<RunGit, String> {
+        let root = self
+            .inner
+            .store
+            .read(|tx| project_root(tx, record))
+            .map_err(|e| e.to_string())?;
+        let worktree = worktree_of(record).map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || RunGit::open(&root, &worktree))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
     async fn setup(&self, record: RunRecord) -> Result<bool> {
         let run_id = record.run.id.clone();
         let project = self
@@ -1634,10 +1648,7 @@ impl Engine {
         // from an interrupted setup, before any step changed it).
         let base = match record.base_commit {
             Some(_) => None,
-            None => git(&worktree.path, &["rev-parse", "HEAD"])
-                .await
-                .ok()
-                .map(|sha| sha.trim().to_string()),
+            None => Some(worktree.head.clone()).filter(|sha| !sha.is_empty()),
         };
 
         let done = self.transition(&run_id, |tx, record| {
@@ -1825,7 +1836,7 @@ impl Engine {
         let commits = matches!(kind, StepKind::Implement | StepKind::Custom);
         let (outcome, commit) = match outcome {
             Ok(outcome) if !commits => (Ok(outcome), None),
-            Ok(outcome) => match commit_changes(&task).await {
+            Ok(outcome) => match commit_changes(&task, self.run_git(&record).await).await {
                 Ok(commit) => (Ok(outcome), commit),
                 Err(e) => (Err(format!("cannot commit the agent's changes: {e}")), None),
             },
@@ -1985,7 +1996,11 @@ impl Engine {
         let worktree = worktree_of(&record)?;
         let isolation = match config.isolation.mode {
             IsolationMode::None => Ok(None),
-            IsolationMode::Podman => isolation_of(&record, config, &worktree).await.map(Some),
+            IsolationMode::Podman => {
+                isolation_of(&record, config, &worktree, self.run_git(&record).await)
+                    .await
+                    .map(Some)
+            }
         };
 
         let Some(attempt) = self.transition(&run_id, |tx, record| {
@@ -2157,12 +2172,13 @@ impl Engine {
         else {
             return Ok(false);
         };
+        let git = self.run_git(&record).await.map_err(Error::Internal)?;
         let attempts = self.inner.store.read(|tx| tx.attempts(&run_id))?;
         let task = PullRequestTask {
             run_id: run_id.clone(),
             title: record.run.title.clone(),
             branch: record.run.branch.clone().unwrap_or_default(),
-            worktree: worktree_of(&record)?,
+            git,
             draft,
             prompt: record.run.prompt.clone(),
             issue: record.run.issue,
@@ -2289,7 +2305,7 @@ impl Engine {
         harness: &str,
         worktree: &Path,
     ) -> std::result::Result<Option<crate::sandbox::Profile>, String> {
-        let (isolation, from_command) = self
+        let (isolation, from_command, root) = self
             .inner
             .store
             .read(|tx| {
@@ -2298,7 +2314,7 @@ impl Engine {
                     .ok_or_else(|| Error::NotFound(format!("no run {run_id}")))?;
                 let root = project_root(tx, &record)?;
                 config_of(&record, &root)
-                    .map(|config| (config.isolation.agents, record.run.origin.is_some()))
+                    .map(|config| (config.isolation.agents, record.run.origin.is_some(), root))
             })
             .map_err(|e| format!("cannot read the run's isolation: {e}"))?;
         // An unreadable node policy may be the one requiring the sandbox.
@@ -2330,11 +2346,12 @@ impl Engine {
                 ));
             }
         }
-        profile.git_dir = crate::sandbox::git_dir(worktree);
-        profile.git_identity = crate::sandbox::git_identity(worktree);
+        let git = RunGit::open(&root, worktree)?;
+        profile.git_identity = crate::sandbox::git_identity(&git);
         let (extra, mut notes) = crate::sandbox::extra_paths(&home);
         profile.extra_read_only = extra;
-        notes.extend(crate::sandbox::hooks_warning(worktree));
+        notes.extend(crate::sandbox::hooks_warning(&git));
+        profile.git = Some(git);
         if !notes.is_empty() {
             let _ = self
                 .inner
@@ -2521,14 +2538,16 @@ async fn isolation_of(
     record: &RunRecord,
     config: &Config,
     worktree: &Path,
+    git: std::result::Result<RunGit, String>,
 ) -> std::result::Result<(agentux_config::Image, Option<PathBuf>), String> {
     let mut files = HashMap::new();
     for path in DEVCONTAINER_FILES {
         let text = match &record.base_commit {
             Some(base) => {
                 let object = format!("{base}:{path}");
-                match git(worktree, &["cat-file", "-e", &object]).await {
-                    Ok(_) => Some(git(worktree, &["show", &object]).await?),
+                let git = git.as_ref().map_err(Clone::clone)?;
+                match git.run(&["cat-file", "-e", &object]) {
+                    Ok(_) => Some(git.run(&["show", &object])?),
                     Err(_) => None,
                 }
             }
@@ -2543,14 +2562,7 @@ async fn isolation_of(
     let image = config
         .isolation
         .image(|path| Ok(files.get(path).cloned().flatten()))?;
-    let git_dir = git(
-        worktree,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await
-    .ok()
-    .map(|dir| PathBuf::from(dir.trim()))
-    .filter(|dir| dir.is_absolute() && !dir.starts_with(worktree));
+    let git_dir = git.ok().map(|git| git.common_dir);
     Ok((image, git_dir))
 }
 
@@ -2946,21 +2958,29 @@ fn end_sessions(tx: &mut Tx<'_>, run_id: &str) -> Result<()> {
 
 /// Commits everything that changed in the worktree since the last commit.
 /// Returns `<short sha> <subject>`, or `None` when nothing changed.
-async fn commit_changes(task: &AgentTask) -> std::result::Result<Option<String>, String> {
-    let dir = &task.worktree;
-    if git(dir, &["status", "--porcelain"])
-        .await?
-        .trim()
-        .is_empty()
-    {
+async fn commit_changes(
+    task: &AgentTask,
+    git: std::result::Result<RunGit, String>,
+) -> std::result::Result<Option<String>, String> {
+    let git = git?;
+    let (subject, body) = commit_message(task);
+    tokio::task::spawn_blocking(move || commit_all(&git, &subject, &body))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn commit_all(
+    git: &RunGit,
+    subject: &str,
+    body: &str,
+) -> std::result::Result<Option<String>, String> {
+    if !git.stage_all()? {
         return Ok(None);
     }
-    git(dir, &["add", "--all"]).await?;
-    let (subject, body) = commit_message(task);
     let mut args: Vec<&str> = Vec::new();
     // A daemon cannot ask for an identity; use a neutral one if git has none.
-    if !git(dir, &["config", "user.email"])
-        .await
+    if !git
+        .run(&["config", "user.email"])
         .is_ok_and(|email| !email.trim().is_empty())
     {
         args.extend([
@@ -2970,9 +2990,9 @@ async fn commit_changes(task: &AgentTask) -> std::result::Result<Option<String>,
             "user.email=agentux@localhost",
         ]);
     }
-    args.extend(["commit", "--quiet", "-m", &subject, "-m", &body]);
-    git(dir, &args).await?;
-    let sha = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
+    args.extend(["commit", "--quiet", "-m", subject, "-m", body]);
+    git.run(&args)?;
+    let sha = git.run(&["rev-parse", "--short", "HEAD"])?;
     Ok(Some(format!("{} {subject}", sha.trim())))
 }
 
@@ -2998,28 +3018,6 @@ fn commit_message(task: &AgentTask) -> (String, String) {
         body.push_str(&format!("\n\nRefs #{issue}"));
     }
     (cut_line(&subject, 72), body)
-}
-
-/// Runs git in `dir` and returns its stdout.
-async fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
 }
 
 /// The organization's permissions (protocol ADR 0021), a floor under every
