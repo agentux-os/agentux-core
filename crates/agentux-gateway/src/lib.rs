@@ -1728,6 +1728,25 @@ pub async fn run(
     .await
 }
 
+/// Shutdown draining behavior for [`run_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOptions {
+    /// When true, wait for active (non-terminal) runs to finish after entering
+    /// `draining` state, up to `drain_timeout`, before returning.
+    pub drain_until_idle: bool,
+    /// Maximum duration to wait for active runs to finish during drain.
+    pub drain_timeout: Duration,
+}
+
+impl Default for DrainOptions {
+    fn default() -> Self {
+        Self {
+            drain_until_idle: false,
+            drain_timeout: Duration::from_secs(90),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_metadata(
     config: NodeConfig,
@@ -1737,17 +1756,50 @@ pub async fn run_with_metadata(
     agentux_version: &str,
     commands: Option<channel::CommandOptions>,
     metadata: NodeMetadata,
+    log: impl FnMut(&str),
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    run_with_options(
+        config,
+        socket,
+        sink,
+        state_path,
+        agentux_version,
+        commands,
+        metadata,
+        DrainOptions::default(),
+        log,
+        stop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_options(
+    config: NodeConfig,
+    socket: PathBuf,
+    sink: impl Sink,
+    state_path: Option<PathBuf>,
+    agentux_version: &str,
+    commands: Option<channel::CommandOptions>,
+    metadata: NodeMetadata,
+    drain: DrainOptions,
     mut log: impl FnMut(&str),
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     metadata.validate()?;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<channel::Out>();
     let negotiated = Negotiated::default();
+    let draining = commands
+        .as_ref()
+        .map(|options| options.draining.clone())
+        .unwrap_or_default();
     let config_path = commands
         .as_ref()
         .and_then(|options| options.config_path.clone());
     let command_task = commands.map(|mut options| {
         options.accepted = negotiated.clone();
+        options.draining = draining.clone();
         tokio::spawn(channel::command_loop(
             config.clone(),
             socket.clone(),
@@ -1764,6 +1816,8 @@ pub async fn run_with_metadata(
         state_path,
         agentux_version,
         metadata,
+        drain,
+        draining,
         negotiated,
         &mut out_rx,
         &mut log,
@@ -1785,6 +1839,8 @@ async fn run_loop(
     state_path: Option<PathBuf>,
     agentux_version: &str,
     metadata: NodeMetadata,
+    drain: DrainOptions,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     negotiated: Negotiated,
     out_rx: &mut tokio::sync::mpsc::UnboundedReceiver<channel::Out>,
     log: &mut impl FnMut(&str),
@@ -1862,14 +1918,96 @@ async fn run_loop(
         loop {
             tokio::select! {
                 _ = &mut stop => {
+                    draining.store(true, std::sync::atomic::Ordering::Release);
                     node_state.status = NodeOperationalStatus::Draining;
                     if let Err(error) = client.replace_node_state(&node_state).await {
                         log(&format!("cannot persist node shutdown state: {error}"));
                     }
                     let runs = client.list_runs().await.unwrap_or_default();
-                    let active = runs.iter().filter(|r| !r.status.is_terminal()).count();
-                    let waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
+                    let mut active = runs.iter().filter(|r| !r.status.is_terminal()).count();
+                    let mut waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
                     outbox.push(messages.heartbeat(node_state.status, active, waiting));
+                    let _ = messages.commit_outbox(&outbox);
+                    let _ = outbox.flush(&sink, messages.replay_enabled()).await;
+                    let _ = messages.commit_outbox(&outbox);
+
+                    if drain.drain_until_idle && active > 0 {
+                        log(&format!(
+                            "draining until idle: waiting for {active} active run(s) (timeout {}s)",
+                            drain.drain_timeout.as_secs()
+                        ));
+                        let deadline = tokio::time::Instant::now() + drain.drain_timeout;
+                        let mut poll = tokio::time::interval(Duration::from_millis(500));
+                        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut last_hb = tokio::time::Instant::now();
+                        while active > 0 {
+                            if tokio::time::Instant::now() >= deadline {
+                                log(&format!(
+                                    "drain timeout reached after {}s with {active} active run(s) remaining",
+                                    drain.drain_timeout.as_secs()
+                                ));
+                                break;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    log(&format!(
+                                        "drain timeout reached after {}s with {active} active run(s) remaining",
+                                        drain.drain_timeout.as_secs()
+                                    ));
+                                    break;
+                                }
+                                event = events.next() => match event {
+                                    Ok(Some(event)) => {
+                                        if let Some(message) = messages.from_event(&event) {
+                                            outbox.push(message);
+                                        }
+                                        let _ = messages.commit_local_event(event.seq, &outbox);
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        log("agentuxd closed the event stream while draining");
+                                        break;
+                                    }
+                                },
+                                Some(out) = out_rx.recv() => match out {
+                                    channel::Out::Snapshot { params, id, reply } => {
+                                        let (response, stream_open) = serve_snapshot(
+                                            &mut client,
+                                            &mut events,
+                                            &mut messages,
+                                            &mut outbox,
+                                            &params,
+                                            &id,
+                                        )
+                                        .await;
+                                        let _ = reply.send(response);
+                                        if !stream_open {
+                                            log("agentuxd closed the event stream while draining");
+                                            break;
+                                        }
+                                    }
+                                    out => {
+                                        let _ = handle_gateway_out(out, &mut messages, &mut outbox, log);
+                                    }
+                                },
+                                _ = poll.tick() => {
+                                    if let Ok(runs) = client.list_runs().await {
+                                        active = runs.iter().filter(|r| !r.status.is_terminal()).count();
+                                        waiting = runs.iter().filter(|r| r.status == RunStatus::Waiting).count();
+                                    }
+                                    if active == 0 || last_hb.elapsed() >= Duration::from_secs(5) {
+                                        outbox.push(messages.heartbeat(node_state.status, active, waiting));
+                                        let _ = messages.commit_outbox(&outbox);
+                                        last_hb = tokio::time::Instant::now();
+                                    }
+                                }
+                            }
+                            if !outbox.is_empty() {
+                                let _ = outbox.flush(&sink, messages.replay_enabled()).await;
+                                let _ = messages.commit_outbox(&outbox);
+                            }
+                        }
+                    }
+
                     if let Ok(Ok(Some(event))) =
                         tokio::time::timeout(Duration::from_millis(250), events.next()).await
                     {
@@ -1877,9 +2015,14 @@ async fn run_loop(
                             outbox.push(message);
                         }
                         let _ = messages.commit_local_event(event.seq, &outbox);
-                    } else {
-                        let _ = messages.commit_outbox(&outbox);
                     }
+                    while let Ok(out) = out_rx.try_recv() {
+                        if let channel::Out::Snapshot { .. } = out {
+                            continue;
+                        }
+                        let _ = handle_gateway_out(out, &mut messages, &mut outbox, log);
+                    }
+                    let _ = messages.commit_outbox(&outbox);
                     let _ = outbox.flush(&sink, messages.replay_enabled()).await;
                     let _ = messages.commit_outbox(&outbox);
                     return Ok(());
@@ -3409,5 +3552,12 @@ mod tests {
         assert_eq!(outbox.dropped, 2);
         assert!(outbox.flush(&Failing, true).await.is_err());
         assert_eq!(outbox.queue.front(), Some(&json!(2)));
+    }
+
+    #[test]
+    fn drain_options_defaults_match_adr_0032() {
+        let opts = DrainOptions::default();
+        assert!(!opts.drain_until_idle);
+        assert_eq!(opts.drain_timeout, Duration::from_secs(90));
     }
 }

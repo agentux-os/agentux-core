@@ -107,6 +107,9 @@ serve_args=(
 if [[ -n "$max_active_runs" ]]; then
     serve_args+=("--max-active-runs" "$max_active_runs")
 fi
+if [[ "${AGENTUX_NODE_DRAIN_UNTIL_IDLE:-0}" == "1" ]]; then
+    serve_args+=("--drain-until-idle")
+fi
 if [[ "${AGENTUX_NODE_FAKE_AGENTS:-0}" == "1" ]]; then
     serve_args+=("--fake-agents")
 fi

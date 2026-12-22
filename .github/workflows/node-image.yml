@@ -1,0 +1,77 @@
+name: node image
+
+# Builds Containerfile.node and runs smoke + ADR 0024 sandbox acceptance checks
+# inside the built container image (ADR 0032 Phase 3).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: agentux-node:ci
+
+jobs:
+  node-image:
+    name: agentux-node image & sandbox smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Enable unprivileged user namespaces for nested bwrap/pasta
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build Containerfile.node
+        run: podman build --file Containerfile.node --tag "$IMAGE" .
+
+      - name: Verify runtime invariants and entrypoint guards
+        run: |
+          set -euo pipefail
+          uid="$(podman run --rm --entrypoint id "$IMAGE" -u)"
+          gid="$(podman run --rm --entrypoint id "$IMAGE" -g)"
+          test "$uid" = "10002"
+          test "$gid" = "10002"
+          podman run --rm --entrypoint aux "$IMAGE" --version
+          podman run --rm --entrypoint agentuxd "$IMAGE" --version
+          podman run --rm --entrypoint bwrap "$IMAGE" --version
+          podman run --rm --entrypoint pasta "$IMAGE" --version
+          podman run --rm --entrypoint grep "$IMAGE" -Eq 'isolation:[[:space:]]*required' /etc/agentux/node-policy.yaml
+          podman run --rm --entrypoint aux "$IMAGE" node serve --help | grep -q -- '--drain-until-idle'
+
+          # Entrypoint must refuse env-var token delivery.
+          if podman run --rm -e AGENTUX_NODE_TOKEN=auxe2_bad "$IMAGE" 2>&1 | grep -q 'forbidden'; then
+            echo "ok: AGENTUX_NODE_TOKEN rejected"
+          else
+            echo "::error::entrypoint did not reject AGENTUX_NODE_TOKEN"
+            exit 1
+          fi
+
+          # Entrypoint must refuse unanchored auxe1_ tokens by default.
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          chmod 0755 "$tmp"
+          printf 'auxe1_cmd-0123456789abcdef_secret\n' > "$tmp/token"
+          chmod 0644 "$tmp/token"
+          if podman run --rm \
+              -e AGENTUX_COMMAND_URL=https://command.example.invalid \
+              -e AGENTUX_NODE_TOKEN_FILE=/run/secrets/tok \
+              -v "$tmp/token:/run/secrets/tok:ro" \
+              "$IMAGE" 2>&1 | grep -q 'non-auxe2_'; then
+            echo "ok: auxe1_ token rejected by default"
+          else
+            echo "::error::entrypoint did not reject auxe1_ token"
+            exit 1
+          fi
+
+      - name: Verify nested Bubblewrap availability (no --privileged)
+        run: |
+          set -euo pipefail
+          podman run --rm --entrypoint sh "$IMAGE" -c '
+            bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+              --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+              --unshare-pid --unshare-net --die-with-parent -- /usr/bin/true
+          '

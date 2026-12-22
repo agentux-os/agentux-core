@@ -38,7 +38,8 @@ Runs non-root as `uid/gid 10002` (distinct from `agentux-command`'s `10001`).
 | `CREDENTIALS_DIRECTORY` | `/run/agentux-credentials` | Mount provider API keys and MCP secrets as `0400` files owned by `10002` here — never as `type=env`. |
 | `SSL_CERT_FILE` | *(system default)* | Mount a **combined** CA bundle (public roots + org CA) here for non-root containers; `/etc/pki/ca-trust/source/anchors/` is ignored without root `update-ca-trust`. |
 | `AGENTUX_NODE_SOCKET_TIMEOUT` | `30` | Seconds to wait for `agentuxd.sock`. |
-| `AGENTUX_NODE_DRAIN_TIMEOUT` | `90` | Seconds to wait for `aux node gateway` to emit `draining` and flush on `SIGTERM`. |
+| `AGENTUX_NODE_DRAIN_TIMEOUT` | `90` | Seconds to wait for `aux node gateway` to emit `draining`, optionally wait for active runs, and flush on `SIGTERM`. |
+| `AGENTUX_NODE_DRAIN_UNTIL_IDLE` | `0` | Set `1` to pass `--drain-until-idle` to `aux node serve`: after emitting `draining` and refusing new `run.start` commands, wait for active runs to finish (up to `AGENTUX_NODE_DRAIN_TIMEOUT`) before exiting. |
 | `AGENTUX_NODE_FAKE_AGENTS` | `0` | Set `1` to pass `--fake-agents` to `aux daemon`. |
 | `AGENTUX_NODE_AUTO_APPROVE_PERMISSIONS` | `0` | Entrypoint flag mapped to `aux daemon --auto-approve-permissions`. Fails closed unless `AGENTUX_NODE_AUTO_APPROVE_ACK=I_UNDERSTAND`, `agents.isolation: required` is in `/etc/agentux/node-policy.yaml`, and `.trust.confirmed == true` in `node.json`. Prefer Office `request.resolve`. |
 

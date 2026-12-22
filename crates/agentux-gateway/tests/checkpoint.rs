@@ -140,6 +140,7 @@ async fn command_pages_through_one_pinned_checkpoint_and_acknowledges_it() {
                     pending,
                     accepted: Default::default(),
                     config_path: None,
+                    draining: Default::default(),
                 }),
                 |_| {},
                 async {
