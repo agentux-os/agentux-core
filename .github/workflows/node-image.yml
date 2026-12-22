@@ -79,3 +79,25 @@ jobs:
                 --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
                 --unshare-user --unshare-pid --unshare-net --die-with-parent -- /usr/bin/true
             '
+
+      # The layers of agentuxd's sandbox::Profile::command for `outbound`
+      # under no-new-privileges, with the flags of agentux-command's Quadlet.
+      - name: Verify the outbound agent sandbox (pasta + Bubblewrap)
+        run: |
+          set -euo pipefail
+          out="$(podman run --rm \
+            --user 10002:10002 --read-only --cap-drop=ALL \
+            --tmpfs /tmp:rw,nosuid,nodev --tmpfs /var/tmp:rw,nosuid,nodev --tmpfs /run:rw,nosuid,nodev \
+            --security-opt no-new-privileges \
+            --security-opt unmask=/proc/* \
+            --device /dev/net/tun \
+            --entrypoint sh "$IMAGE" -c '
+              unshare --user --map-current-user --keep-caps \
+                pasta --netns-only --config-net --quiet --no-map-gw -t none -u none -T none -U none -- \
+                setpriv --ambient-caps=-all --inh-caps=-all \
+                bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+                --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
+                --unshare-user --unshare-pid --die-with-parent -- cat /proc/net/dev
+            ')"
+          grep -vE '^(Inter-| face|[[:space:]]*lo:)' <<<"$out" | grep ':' >/dev/null \
+            || { echo "::error::the sandbox has no network: $out"; exit 1; }

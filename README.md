@@ -181,7 +181,7 @@ A sandboxed session sees:
 
 It never sees the daemon's control socket, `/run/user` (D-Bus, keyring, SSH agent), the user's other files, or other harnesses' keys.
 
-**Network.** `outbound` is a network namespace of its own through pasta, with no route to the host's loopback.
+**Network.** `outbound` is a network namespace of its own through pasta, with no route to the host's loopback. Where the daemon runs with `no-new-privileges`, as in a node container, it also needs `unshare` and `setpriv` (util-linux).
 
 **Git.** It uses no user configuration, and makes unsigned commits with the host's identity.
 
