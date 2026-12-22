@@ -370,6 +370,9 @@ enum NodeCommand {
         /// Seconds to wait for the gateway to drain on shutdown
         #[arg(long, default_value_t = 90)]
         drain_timeout: u64,
+        /// Wait for active runs to finish after entering draining state before exiting
+        #[arg(long)]
+        drain_until_idle: bool,
     },
 }
 
@@ -698,6 +701,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
                 pending: agentux_gateway::commands::pending_path().ok_or("HOME is not set")?,
                 accepted: Default::default(),
                 config_path: Some(config_path.clone()),
+                draining: Default::default(),
             };
             eprintln!(
                 "agentux-gateway: reporting {} to {}",
@@ -727,6 +731,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             max_active_runs,
             socket_timeout,
             drain_timeout,
+            drain_until_idle,
         } => serve_node(
             &config_path,
             socket,
@@ -737,6 +742,7 @@ fn node(socket: Option<PathBuf>, command: NodeCommand) -> Result {
             max_active_runs,
             socket_timeout,
             drain_timeout,
+            drain_until_idle,
         ),
     }
 }
@@ -752,6 +758,7 @@ fn serve_node(
     max_active_runs: Option<usize>,
     socket_timeout: u64,
     drain_timeout: u64,
+    drain_until_idle: bool,
 ) -> Result {
     use std::time::{Duration, Instant};
 
@@ -829,6 +836,7 @@ fn serve_node(
         pending: agentux_gateway::commands::pending_path().ok_or("HOME is not set")?,
         accepted: Default::default(),
         config_path: Some(config_path.to_path_buf()),
+        draining: Default::default(),
     };
     eprintln!(
         "agentux-node: serving {} (daemon pid {daemon_pid}, gateway pid {})",
@@ -859,29 +867,41 @@ fn serve_node(
         .enable_all()
         .build()?;
     let gw_result = runtime.block_on(async {
-        let stop = async {
+        let stop_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let stop_signal_notify = stop_started.clone();
+        let stop = async move {
             tokio::select! {
                 () = shutdown_signal() => {}
                 _ = daemon_done_rx => {
                     eprintln!("agentux-node: aux daemon exited unexpectedly");
                 }
             }
+            stop_signal_notify.notify_waiters();
         };
-        tokio::time::timeout(
-            Duration::from_secs(drain_timeout.saturating_add(15)),
-            agentux_gateway::run_with_metadata(
-                config,
-                socket.clone(),
-                sink,
-                agentux_gateway::state_path(),
-                env!("CARGO_PKG_VERSION"),
-                Some(commands),
-                metadata,
-                |line| eprintln!("agentux-gateway: {line}"),
-                stop,
-            ),
-        )
-        .await
+        let drain_opts = agentux_gateway::DrainOptions {
+            drain_until_idle,
+            drain_timeout: Duration::from_secs(drain_timeout),
+        };
+        let hard_stop = async move {
+            stop_started.notified().await;
+            tokio::time::sleep(Duration::from_secs(drain_timeout.saturating_add(15))).await;
+        };
+        let run = agentux_gateway::run_with_options(
+            config,
+            socket.clone(),
+            sink,
+            agentux_gateway::state_path(),
+            env!("CARGO_PKG_VERSION"),
+            Some(commands),
+            metadata,
+            drain_opts,
+            |line| eprintln!("agentux-gateway: {line}"),
+            stop,
+        );
+        tokio::select! {
+            result = run => Ok(result),
+            () = hard_stop => Err(()),
+        }
     });
 
     let daemon_exited_early = {
@@ -1461,4 +1481,33 @@ fn worktree(command: WorktreeCommand) -> Result {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_serve_parses_drain_until_idle() {
+        let cli = Cli::try_parse_from([
+            "aux",
+            "node",
+            "serve",
+            "--drain-until-idle",
+            "--drain-timeout",
+            "120",
+        ])
+        .expect("aux node serve --drain-until-idle should parse");
+        match cli.command {
+            Command::Node(NodeCommand::Serve {
+                drain_until_idle,
+                drain_timeout,
+                ..
+            }) => {
+                assert!(drain_until_idle);
+                assert_eq!(drain_timeout, 120);
+            }
+            _ => panic!("expected NodeCommand::Serve"),
+        }
+    }
 }

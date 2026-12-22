@@ -10,6 +10,8 @@
 //! unnoticed. Why a connection ended is logged.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -68,6 +70,9 @@ pub struct CommandOptions {
     /// ([`crate::config_path`]). Without it they last until the process
     /// ends.
     pub config_path: Option<PathBuf>,
+    /// Shared flag set when the gateway enters draining state: refuses new
+    /// `run.start` commands while keeping active-run commands working.
+    pub draining: Arc<AtomicBool>,
 }
 
 /// `wss://command/v1/protocol/connect?nodeId=...` from the config's URL.
@@ -219,6 +224,7 @@ pub async fn command_loop(
             options.config_path.clone(),
             options.policy.clone(),
             options.accepted.clone(),
+            options.draining.clone(),
             pending,
             answers,
             jobs_rx,
@@ -296,6 +302,18 @@ pub async fn command_loop(
     }
 }
 
+/// Refuses a new `run.start` command while the node is draining.
+fn draining_response(request: &Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request.get("id").cloned().unwrap_or(Value::Null),
+        "error": {
+            "code": commands::DENIED,
+            "message": "node is draining and cannot start new runs"
+        }
+    })
+}
+
 /// Runs a connection's commands in order, and the commands someone at the
 /// node decided on every few seconds; gives its state back when the
 /// connection's job channel closes.
@@ -306,6 +324,7 @@ async fn worker(
     config_path: Option<PathBuf>,
     policy: Policy,
     accepted: crate::Negotiated,
+    draining: Arc<AtomicBool>,
     pending: Pending,
     mut answers: Answers,
     mut jobs: UnboundedReceiver<Value>,
@@ -317,6 +336,16 @@ async fn worker(
         tokio::select! {
             job = jobs.recv() => {
                 let Some(request) = job else { break };
+                if draining.load(Ordering::Acquire)
+                    && request.get("method").and_then(Value::as_str) == Some("run.start")
+                {
+                    let _ = done.send(commands::Handled {
+                        response: draining_response(&request),
+                        event: None,
+                        gateway_command: None,
+                    });
+                    continue;
+                }
                 let mut handled = commands::handle(
                     &mut client,
                     &config,
@@ -429,6 +458,25 @@ mod tests {
         assert_eq!(
             connect_url(&config("http://localhost:8080")),
             "ws://localhost:8080/v1/protocol/connect?nodeId=node%20a%2F1"
+        );
+    }
+
+    #[test]
+    fn draining_response_uses_denied_code_and_preserves_id() {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "cmd-42",
+            "method": "run.start",
+            "params": {}
+        });
+        let resp = draining_response(&request);
+        assert_eq!(resp["id"], "cmd-42");
+        assert_eq!(resp["error"]["code"], commands::DENIED);
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("draining")
         );
     }
 }

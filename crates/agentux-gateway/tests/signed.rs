@@ -251,6 +251,7 @@ async fn node_keys_hands_a_node_its_keys_and_rotates_them() {
             pending: dir.path().join("pending.json"),
             accepted: Default::default(),
             config_path: Some(config_path.clone()),
+            draining: Default::default(),
         },
         out,
     ));
