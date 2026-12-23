@@ -9,7 +9,8 @@ name: real harnesses
 # Credentials (repository secrets; never printed):
 #   claude-code  ANTHROPIC_API_KEY, or CLAUDE_CODE_OAUTH_TOKEN
 #   codex        OPENAI_API_KEY
-#   antigravity  AGENTUX_E2E_ANTIGRAVITY_TOKEN (its OAuth token file), and the
+#   antigravity  GEMINI_API_KEY or GOOGLE_API_KEY (or
+#                AGENTUX_E2E_ANTIGRAVITY_TOKEN, its OAuth token file), and the
 #                variable ANTIGRAVITY_INSTALL (the command that installs
 #                agy)
 # Pull requests (optional): variable AGENTUX_E2E_REPO (owner/name of a
@@ -43,6 +44,8 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       ANTIGRAVITY_TOKEN: ${{ secrets.AGENTUX_E2E_ANTIGRAVITY_TOKEN }}
       ANTIGRAVITY_INSTALL: ${{ vars.ANTIGRAVITY_INSTALL }}
       AGENTUX_E2E_REPO: ${{ vars.AGENTUX_E2E_REPO }}
@@ -59,7 +62,7 @@ jobs:
           case "$HARNESS" in
             claude-code) [ -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN" ] && ready=true ;;
             codex) [ -n "$OPENAI_API_KEY" ] && ready=true ;;
-            antigravity) [ -n "$ANTIGRAVITY_TOKEN" ] && [ -n "$ANTIGRAVITY_INSTALL" ] && ready=true ;;
+            antigravity) [ -n "$ANTIGRAVITY_TOKEN$GEMINI_API_KEY$GOOGLE_API_KEY" ] && [ -n "$ANTIGRAVITY_INSTALL" ] && ready=true ;;
           esac
           [ "$ready" = true ] || echo "::notice::$HARNESS skipped: its credentials are not configured (see the workflow's header)"
           echo "ready=$ready" >> "$GITHUB_OUTPUT"
@@ -81,13 +84,15 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           cargo build --release --locked --bin aux --bin agentuxd
 
-      - name: Sign in to Antigravity
+      - name: Install and configure Antigravity
         if: steps.ready.outputs.ready == 'true' && matrix.harness == 'antigravity'
         run: |
           sh -c "$ANTIGRAVITY_INSTALL"
-          mkdir -p "$HOME/.gemini/antigravity-cli"
-          printf '%s' "$ANTIGRAVITY_TOKEN" > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-          chmod 600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+          if [ -n "$ANTIGRAVITY_TOKEN" ]; then
+            mkdir -p "$HOME/.gemini/antigravity-cli"
+            printf '%s' "$ANTIGRAVITY_TOKEN" > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+            chmod 600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+          fi
 
       - name: A full run
         if: steps.ready.outputs.ready == 'true'
