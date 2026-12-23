@@ -213,6 +213,13 @@ pub struct Setup {
     pub on_load_session: Box<dyn Fn(&str) + Send + Sync>,
     /// Advertise `mcpCapabilities.http`.
     pub mcp_http: bool,
+    /// Auth methods advertised in `initialize`.
+    pub auth_methods: Vec<acp::AuthMethod>,
+    /// When set, `session/new` and `session/load` fail with `auth_required`
+    /// until `authenticate` succeeds with this method ID.
+    pub require_auth: Option<String>,
+    /// Called with the method ID of each `authenticate` request.
+    pub on_authenticate: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 /// The history a loaded session replays.
@@ -227,6 +234,9 @@ impl Default for Setup {
             load_session: false,
             on_load_session: Box::new(|_| {}),
             mcp_http: false,
+            auth_methods: Vec::new(),
+            require_auth: None,
+            on_authenticate: Box::new(|_| {}),
         }
     }
 }
@@ -243,6 +253,9 @@ pub fn spawn_with(
         load_session,
         on_load_session,
         mcp_http,
+        auth_methods,
+        require_auth,
+        on_authenticate,
     } = setup;
     let model_option = (!models.is_empty()).then(|| {
         acp::SessionConfigOption::select(
@@ -261,6 +274,7 @@ pub fn spawn_with(
     let (client_read, client_write) = tokio::io::split(client_io);
 
     let cwd: Arc<Mutex<PathBuf>> = Arc::default();
+    let authed: Arc<Mutex<Option<String>>> = Arc::default();
     let turn_token = Arc::new(Mutex::new(CancellationToken::new()));
     let agent = Agent
         .v1()
@@ -268,24 +282,46 @@ pub fn spawn_with(
         .on_receive_request(
             async move |request: acp::InitializeRequest, responder, _cx| {
                 responder.respond(
-                    acp::InitializeResponse::new(request.protocol_version).agent_capabilities(
-                        acp::AgentCapabilities::new()
-                            .load_session(load_session)
-                            .mcp_capabilities(acp::McpCapabilities::new().http(mcp_http)),
-                    ),
+                    acp::InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(
+                            acp::AgentCapabilities::new()
+                                .load_session(load_session)
+                                .mcp_capabilities(acp::McpCapabilities::new().http(mcp_http)),
+                        )
+                        .auth_methods(auth_methods.clone()),
                 )
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             {
+                let authed = Arc::clone(&authed);
+                async move |request: acp::AuthenticateRequest, responder, _cx| {
+                    let method = request.method_id.0.to_string();
+                    on_authenticate(&method);
+                    *authed.lock().unwrap() = Some(method);
+                    responder.respond(acp::AuthenticateResponse::new())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
                 let cwd = Arc::clone(&cwd);
+                let authed = Arc::clone(&authed);
+                let require_auth = require_auth.clone();
                 async move |request: acp::LoadSessionRequest,
                             responder,
                             cx: ConnectionTo<Client>| {
                     if !load_session {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    }
+                    if let Some(required) = &require_auth
+                        && authed.lock().unwrap().as_deref() != Some(required.as_str())
+                    {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
                     on_load_session(&request.session_id.0);
                     *cwd.lock().unwrap() = request.cwd;
@@ -303,7 +339,15 @@ pub fn spawn_with(
         .on_receive_request(
             {
                 let cwd = Arc::clone(&cwd);
+                let authed = Arc::clone(&authed);
+                let require_auth = require_auth.clone();
                 async move |request: acp::NewSessionRequest, responder, _cx| {
+                    if let Some(required) = &require_auth
+                        && authed.lock().unwrap().as_deref() != Some(required.as_str())
+                    {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
+                    }
                     on_new_session(&request);
                     *cwd.lock().unwrap() = request.cwd;
                     responder.respond(

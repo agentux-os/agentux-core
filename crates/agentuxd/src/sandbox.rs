@@ -76,6 +76,10 @@ pub struct Profile {
     /// Whether the daemon runs with `no-new-privileges`, as in a node
     /// container (ADR 0032).
     pub no_new_privs: bool,
+    /// Mount the harness state root on a per-session tmpfs (keeping declared
+    /// subdirectories like `sessions/` persistent) so an API-key login never
+    /// writes `auth.json` to disk.
+    pub ephemeral_auth: bool,
     sandbox: HarnessSandbox,
 }
 
@@ -107,6 +111,7 @@ impl Profile {
             other_keys,
             extra_read_only: Vec::new(),
             no_new_privs: no_new_privs(),
+            ephemeral_auth: false,
             sandbox,
         })
     }
@@ -127,6 +132,11 @@ impl Profile {
 
     fn npm_cache(&self) -> PathBuf {
         self.home.join(SANDBOX_DIR).join("npm")
+    }
+
+    /// Whether the host has a credential file to mount for this harness.
+    pub fn has_host_credential(&self) -> bool {
+        self.credential().is_some()
     }
 
     /// The host's credential file and where it goes, if the host has one.
@@ -212,9 +222,19 @@ impl Profile {
             git_mounts(git, &mut bwrap);
         }
         let state = self.state_dir();
-        bind(&mut bwrap, "--bind", &state, &state);
-        if let Some((host, inside)) = self.credential() {
-            bind(&mut bwrap, "--bind", &host, &inside);
+        if self.ephemeral_auth && self.credential().is_none() {
+            bind(&mut bwrap, "--tmpfs", &state, &state);
+            for dir in self.sandbox.state_dirs {
+                if !dir.is_empty() {
+                    let sub = state.join(dir);
+                    bind(&mut bwrap, "--bind", &sub, &sub);
+                }
+            }
+        } else {
+            bind(&mut bwrap, "--bind", &state, &state);
+            if let Some((host, inside)) = self.credential() {
+                bind(&mut bwrap, "--bind", &host, &inside);
+            }
         }
         for path in &self.extra_read_only {
             bind(&mut bwrap, "--ro-bind", path, path);
@@ -797,5 +817,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn ephemeral_auth_mounts_state_on_tmpfs_and_keeps_sessions_dir() {
+        let mut p = profile(AgentNetwork::None);
+        p.ephemeral_auth = true;
+        let (_, args) = p.command("x", &[]);
+        let state = "/home/ana/.local/share/agentux/sandbox/state/codex";
+        let sessions = "/home/ana/.local/share/agentux/sandbox/state/codex/sessions";
+        assert!(has(&args, &["--tmpfs", state]));
+        assert!(!has(&args, &["--bind", state, state]));
+        assert!(has(&args, &["--bind", sessions, sessions]));
     }
 }
