@@ -8,6 +8,11 @@ name: node image
 # Pushes to main publish :main and :sha-<12>. Pushes of a vX.Y.Z tag matching
 # Cargo.toml publish :X.Y.Z, :latest, and :sha-<12>. Non-main workflow_dispatch
 # runs publish only :test-<sha12> and never move :main or :latest.
+#
+# The image without agents has the tags above. The one with Codex has the same
+# tags ending in -codex. The one with Claude Code is built and checked, never
+# published: distributing Claude Code needs the owner to accept its terms
+# (https://code.claude.com/docs/en/legal-and-compliance).
 
 on:
   push:
@@ -24,16 +29,16 @@ env:
 
 jobs:
   build:
-    name: agentux-node (${{ matrix.arch }})
+    name: agentux-node (${{ matrix.arch }}${{ matrix.variant.suffix }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+        arch: [amd64, arm64]
+        variant:
+          - { suffix: "", harnesses: none, publish: true }
+          - { suffix: "-codex", harnesses: codex, publish: true }
+          - { suffix: "-claude-codex", harnesses: "claude-code,codex", publish: false }
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: write
@@ -69,6 +74,7 @@ jobs:
           local_image="$IMAGE:build-${{ matrix.arch }}"
           podman build --pull \
             --file Containerfile.node \
+            --build-arg "HARNESSES=${{ matrix.variant.harnesses }}" \
             --build-arg "AGENTUX_VERSION=$img_version" \
             --build-arg "AGENTUX_REVISION=$GITHUB_SHA" \
             --tag "$local_image" \
@@ -118,6 +124,27 @@ jobs:
           fi
           grep -q 'non-auxe2_' <<<"$out" || { echo "::error::unexpected error for auxe1_ token: $out"; exit 1; }
           echo "ok: auxe1_ token rejected by default"
+
+      # What the node reports to Command, which places missions by it.
+      - name: Verify the agents agentuxd finds
+        env:
+          HARNESSES: ${{ matrix.variant.harnesses }}
+        run: |
+          set -euo pipefail
+          list="$(podman run --rm --read-only --cap-drop=ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev \
+            -e HOME=/tmp/home -e XDG_RUNTIME_DIR=/tmp/run \
+            --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c '
+              mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+              aux daemon >&2 &
+              for _ in $(seq 60); do aux ps >/dev/null 2>&1 && break; sleep 0.5; done
+              aux agents --json
+            ')"
+          found="$(jq -r '[.[] | select(.installed) | .id] | sort | join(",")' <<<"$list")"
+          wanted="$HARNESSES"
+          [ "$wanted" = none ] && wanted=""
+          test "$found" = "$wanted" || { echo "::error::agents found: '$found', built with: '$wanted'"; exit 1; }
+          echo "ok: agents found: ${found:-none}"
 
       - name: Verify nested Bubblewrap availability (no --privileged)
         run: |
@@ -171,14 +198,14 @@ jobs:
       - name: Upload SPDX SBOM
         uses: actions/upload-artifact@v7
         with:
-          name: sbom-${{ matrix.arch }}
+          name: sbom${{ matrix.variant.suffix }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/agentux-node-${{ matrix.arch }}.spdx.json
           retention-days: 14
           overwrite: true
           if-no-files-found: error
 
       - name: Push by architecture
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.variant.publish
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -187,25 +214,31 @@ jobs:
           mkdir -p "$RUNNER_TEMP/digests"
           podman push --digestfile "$RUNNER_TEMP/digests/${{ matrix.arch }}" \
             "$IMAGE:build-${{ matrix.arch }}" \
-            "docker://$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+            "docker://$IMAGE:${{ github.sha }}-${{ matrix.arch }}${{ matrix.variant.suffix }}"
 
       - name: Upload digest
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.variant.publish
         uses: actions/upload-artifact@v7
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest${{ matrix.variant.suffix }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/${{ matrix.arch }}
           retention-days: 1
           overwrite: true
           if-no-files-found: error
 
   publish:
-    name: publish agentux-node
+    name: publish agentux-node${{ matrix.suffix }}
     needs: build
     if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        suffix: ["", "-codex"]
+    env:
+      SUFFIX: ${{ matrix.suffix }}
     runs-on: ubuntu-24.04
     concurrency:
-      group: node-image-publish-${{ github.ref }}
+      group: node-image-publish${{ matrix.suffix }}-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -216,14 +249,14 @@ jobs:
       - name: Download per-arch digests
         uses: actions/download-artifact@v8
         with:
-          pattern: digest-*
+          pattern: digest${{ matrix.suffix }}-a??64
           path: ${{ runner.temp }}/digests
           merge-multiple: true
 
       - name: Download per-arch SBOMs
         uses: actions/download-artifact@v8
         with:
-          pattern: sbom-*
+          pattern: sbom${{ matrix.suffix }}-a??64
           path: ${{ runner.temp }}/sboms
           merge-multiple: true
 
@@ -239,9 +272,9 @@ jobs:
           amd64="$(cat "$RUNNER_TEMP/digests/amd64")"
           arm64="$(cat "$RUNNER_TEMP/digests/arm64")"
           if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            stage_tag="sha-${GITHUB_SHA::12}"
+            stage_tag="sha-${GITHUB_SHA::12}${SUFFIX}"
           else
-            stage_tag="test-${GITHUB_SHA::12}"
+            stage_tag="test-${GITHUB_SHA::12}${SUFFIX}"
           fi
           docker buildx imagetools create --tag "${IMAGE}:${stage_tag}" \
             "${IMAGE}@${amd64}" "${IMAGE}@${arm64}"
@@ -319,9 +352,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tags="${GITHUB_REF_NAME#v} latest"
+            tags="${GITHUB_REF_NAME#v}${SUFFIX} latest${SUFFIX}"
           else
-            tags="main"
+            tags="main${SUFFIX}"
           fi
           for tag in $tags; do
             skopeo copy --quiet --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:${tag}"
@@ -344,9 +377,9 @@ jobs:
             echo "## Published \`${IMAGE}\`"
             echo
             if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-              promoted="\`${GITHUB_REF_NAME#v}\`, \`latest\`, \`${STAGE_TAG}\`"
+              promoted="\`${GITHUB_REF_NAME#v}${SUFFIX}\`, \`latest${SUFFIX}\`, \`${STAGE_TAG}\`"
             elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
-              promoted="\`main\`, \`${STAGE_TAG}\`"
+              promoted="\`main${SUFFIX}\`, \`${STAGE_TAG}\`"
             else
               promoted="\`${STAGE_TAG}\`"
             fi

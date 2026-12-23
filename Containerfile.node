@@ -4,6 +4,9 @@
 #   podman build -f Containerfile.node -t agentux-node .
 #   podman build -f Containerfile.node --build-arg HARNESSES=claude-code,codex -t agentux-node:claude-codex .
 #
+# The adapter brings Claude Code but doesn't put it on PATH, where agentuxd
+# looks for it; it is linked into /usr/local/bin.
+#
 # HARNESSES accepts: none (default), all, or a comma-separated subset of
 # claude-code,codex,opencode. antigravity is excluded because it is not
 # supported under `agents.isolation: required` (ADR 0024).
@@ -61,6 +64,11 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         && install -d -m 0755 -o 0 -g 0 /opt/agentux/acp \
         && npm install --prefix /opt/agentux/acp --no-audit --no-fund --ignore-scripts ${pkgs} \
         && chmod -R a+rX,go-w /opt/agentux/acp \
+        && case " ${pkgs} " in *" ${CLAUDE_ACP_PKG} "*) \
+            case "$(uname -m)" in x86_64) cpu=x64 ;; aarch64) cpu=arm64 ;; esac \
+            && ln -s "/opt/agentux/acp/node_modules/@anthropic-ai/claude-agent-sdk-linux-${cpu}/claude" /usr/local/bin/claude \
+            && claude --version ;; \
+        esac \
         && npm cache clean --force; \
     fi \
     && rpm -e --nodeps shadow-utils \

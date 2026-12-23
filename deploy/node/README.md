@@ -16,7 +16,7 @@ podman build -f Containerfile.node --build-arg HARNESSES=claude-code,codex -t ag
 
 Pin `BASE_IMAGE` (and deployed `agentux-node` references) by `@sha256:` digest in release pipelines.
 
-- Supported `HARNESSES` values: `none` (default), `all`, or a comma-separated subset of `claude-code,codex,opencode`.
+- Supported `HARNESSES` values: `none` (default), `all`, or a comma-separated subset of `claude-code,codex,opencode`. `opencode` is accepted but not installed: add it in an image of your own.
 - `antigravity` is excluded because it is not supported under `agents.isolation: required` (ADR 0024).
 - Pre-installed ACP adapters live in `/opt/agentux/acp` (`root:root`, `0755`, read-only), outside `/var/lib/agentux-node`, so persistent volumes never shadow them and runs cannot poison a shared writable cache. `agentux-harness` automatically resolves executable binaries from `${AGENTUX_ACP_DIR:-/opt/agentux/acp}/node_modules/.bin` and falls back to `npx -y` when absent.
 
@@ -26,6 +26,10 @@ Pin `BASE_IMAGE` (and deployed `agentux-node` references) by `@sha256:` digest i
 
 - Pushes to `main` publish `:main` and `:sha-<12>`.
 - Pushes of a `vX.Y.Z` tag matching `Cargo.toml` publish `:X.Y.Z`, `:latest`, and `:sha-<12>`.
+- The same tags ending in `-codex` (`:latest-codex`, `:X.Y.Z-codex`, …) are the image with Codex.
+- Codex doesn't use a key from `CREDENTIALS_DIRECTORY` yet. Sign it in once on the node; the key is kept in its volume: `podman exec -i <node> codex login --with-api-key < key-file`.
+- The tags without a suffix have **no agent**: such a node connects to Command but can't run an agent step. Use them as a base image.
+- There is no published image with Claude Code, which has its own [terms](https://code.claude.com/docs/en/legal-and-compliance): build it with `HARNESSES=claude-code` as above.
 - Always pin deployments by manifest-list digest: `ghcr.io/agentux-os/agentux-node@sha256:<digest>`.
 
 Verify the keyless Fulcio/Rekor signature with `cosign`:
