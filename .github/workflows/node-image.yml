@@ -1,11 +1,18 @@
 name: node image
 
-# Builds Containerfile.node and runs smoke + ADR 0024 sandbox acceptance checks
-# inside the built container image (ADR 0032 Phase 3).
+# Builds ghcr.io/agentux-os/agentux-node for amd64 and arm64 on native runners,
+# verifies runtime invariants, entrypoint guards, nested Bubblewrap/pasta
+# sandboxing (ADR 0024 / ADR 0032), and generates an SPDX SBOM for each arch.
+#
+# Pull requests build, smoke-test, and upload SBOM artifacts without pushing.
+# Pushes to main publish :main and :sha-<12>. Pushes of a vX.Y.Z tag matching
+# Cargo.toml publish :X.Y.Z, :latest, and :sha-<12>. Non-main workflow_dispatch
+# runs publish only :test-<sha12> and never move :main or :latest.
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -13,37 +20,82 @@ permissions:
   contents: read
 
 env:
-  IMAGE: agentux-node:ci
+  IMAGE: ghcr.io/agentux-os/agentux-node
 
 jobs:
-  node-image:
-    name: agentux-node image & sandbox smoke
-    runs-on: ubuntu-24.04
+  build:
+    name: agentux-node (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Read workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' Cargo.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "::error::could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
 
       - name: Enable unprivileged user namespaces for nested bwrap/pasta
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build Containerfile.node
-        run: podman build --file Containerfile.node --tag "$IMAGE" .
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            img_version="${GITHUB_REF_NAME#v}"
+          else
+            img_version="${{ steps.version.outputs.version }}-${GITHUB_SHA::12}"
+          fi
+          local_image="$IMAGE:build-${{ matrix.arch }}"
+          podman build --pull \
+            --file Containerfile.node \
+            --build-arg "AGENTUX_VERSION=$img_version" \
+            --build-arg "AGENTUX_REVISION=$GITHUB_SHA" \
+            --tag "$local_image" \
+            .
+          test "$(podman image inspect --format '{{.Architecture}}' "$local_image")" = "${{ matrix.arch }}"
+          source_label="$(podman image inspect --format '{{index .Labels "org.opencontainers.image.source"}}' "$local_image")"
+          rev_label="$(podman image inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' "$local_image")"
+          test "$source_label" = "https://github.com/agentux-os/agentux-core"
+          test "$rev_label" = "$GITHUB_SHA"
 
       - name: Verify runtime invariants and entrypoint guards
         run: |
           set -euo pipefail
-          uid="$(podman run --rm --entrypoint id "$IMAGE" -u)"
-          gid="$(podman run --rm --entrypoint id "$IMAGE" -g)"
+          local_image="$IMAGE:build-${{ matrix.arch }}"
+          uid="$(podman run --rm --entrypoint id "$local_image" -u)"
+          gid="$(podman run --rm --entrypoint id "$local_image" -g)"
           test "$uid" = "10002"
           test "$gid" = "10002"
-          podman run --rm --entrypoint aux "$IMAGE" --version
-          podman run --rm --entrypoint agentuxd "$IMAGE" --version
-          podman run --rm --entrypoint bwrap "$IMAGE" --version
-          podman run --rm --entrypoint pasta "$IMAGE" --version
-          podman run --rm --entrypoint grep "$IMAGE" -Eq 'isolation:[[:space:]]*required' /etc/agentux/node-policy.yaml
-          podman run --rm --entrypoint aux "$IMAGE" node serve --help | grep -q -- '--drain-until-idle'
+          podman run --rm --entrypoint aux "$local_image" --version
+          podman run --rm --entrypoint agentuxd "$local_image" --version
+          podman run --rm --entrypoint bwrap "$local_image" --version
+          podman run --rm --entrypoint pasta "$local_image" --version
+          podman run --rm --entrypoint grep "$local_image" -Eq 'isolation:[[:space:]]*required' /etc/agentux/node-policy.yaml
+          podman run --rm --entrypoint aux "$local_image" node serve --help | grep -q -- '--drain-until-idle'
 
           # Entrypoint must refuse env-var token delivery.
-          if out="$(podman run --rm -e AGENTUX_NODE_TOKEN=auxe2_bad "$IMAGE" 2>&1)"; then
+          if out="$(podman run --rm -e AGENTUX_NODE_TOKEN=auxe2_bad "$local_image" 2>&1)"; then
             echo "::error::entrypoint unexpectedly succeeded with AGENTUX_NODE_TOKEN: $out"
             exit 1
           fi
@@ -60,7 +112,7 @@ jobs:
               -e AGENTUX_COMMAND_URL=https://command.example.invalid \
               -e AGENTUX_NODE_TOKEN_FILE=/run/secrets/tok \
               -v "$tmp/token:/run/secrets/tok:ro" \
-              "$IMAGE" 2>&1)"; then
+              "$local_image" 2>&1)"; then
             echo "::error::entrypoint unexpectedly succeeded with auxe1_ token: $out"
             exit 1
           fi
@@ -74,7 +126,7 @@ jobs:
             --cap-drop=ALL \
             --security-opt no-new-privileges \
             --security-opt unmask=/proc/* \
-            --entrypoint sh "$IMAGE" -c '
+            --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c '
               bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
                 --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp \
                 --unshare-user --unshare-pid --unshare-net --die-with-parent -- /usr/bin/true
@@ -91,7 +143,7 @@ jobs:
             --security-opt no-new-privileges \
             --security-opt unmask=/proc/* \
             --device /dev/net/tun \
-            --entrypoint sh "$IMAGE" -c '
+            --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c '
               unshare --user --map-current-user --keep-caps \
                 pasta --netns-only --config-net --quiet --no-map-gw -t none -u none -T none -U none -- \
                 setpriv --ambient-caps=-all --inh-caps=-all \
@@ -101,3 +153,208 @@ jobs:
             ')"
           grep -vE '^(Inter-| face|[[:space:]]*lo:)' <<<"$out" | grep ':' >/dev/null \
             || { echo "::error::the sandbox has no network: $out"; exit 1; }
+
+      - name: Download Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SPDX SBOM
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/agentux-node-${{ matrix.arch }}.oci.tar"
+          sbom="$RUNNER_TEMP/agentux-node-${{ matrix.arch }}.spdx.json"
+          podman save --format oci-archive -o "$archive" "$IMAGE:build-${{ matrix.arch }}"
+          "${{ steps.syft.outputs.cmd }}" scan "oci-archive:$archive" -o "spdx-json=$sbom"
+          jq -e '.spdxVersion and (.packages | length > 0)' "$sbom" > /dev/null
+          rm -f "$archive"
+
+      - name: Upload SPDX SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ matrix.arch }}
+          path: ${{ runner.temp }}/agentux-node-${{ matrix.arch }}.spdx.json
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Push by architecture
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | podman login ghcr.io --username "${{ github.actor }}" --password-stdin
+          mkdir -p "$RUNNER_TEMP/digests"
+          podman push --digestfile "$RUNNER_TEMP/digests/${{ matrix.arch }}" \
+            "$IMAGE:build-${{ matrix.arch }}" \
+            "docker://$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    name: publish agentux-node
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: node-image-publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download per-arch digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Download per-arch SBOMs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: sbom-*
+          path: ${{ runner.temp }}/sboms
+          merge-multiple: true
+
+      - name: Create multi-arch manifest list
+        id: list
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | podman login ghcr.io --username "${{ github.actor }}" --password-stdin
+          # buildx, cosign, and actions/attest-sbom read Docker's credential file, not Podman's.
+          echo "$TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+          amd64="$(cat "$RUNNER_TEMP/digests/amd64")"
+          arm64="$(cat "$RUNNER_TEMP/digests/arm64")"
+          if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            stage_tag="sha-${GITHUB_SHA::12}"
+          else
+            stage_tag="test-${GITHUB_SHA::12}"
+          fi
+          docker buildx imagetools create --tag "${IMAGE}:${stage_tag}" \
+            "${IMAGE}@${amd64}" "${IMAGE}@${arm64}"
+          for i in 1 2 3 4 5 6; do
+            skopeo inspect --raw "docker://${IMAGE}:${stage_tag}" > "$RUNNER_TEMP/list.json" && break
+            [ "$i" = 6 ] && exit 1
+            sleep $((i * 5))
+          done
+          digest="sha256:$(sha256sum "$RUNNER_TEMP/list.json" | cut -d' ' -f1)"
+          raw="$(cat "$RUNNER_TEMP/list.json")"
+          jq . <<<"$raw"
+          for pair in "amd64=$amd64" "arm64=$arm64"; do
+            jq -e --arg a "${pair%%=*}" --arg d "${pair#*=}" \
+              '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a)] | length == 1 and .[0].digest == $d' \
+              <<<"$raw" > /dev/null || { echo "::error::the list has no linux/${pair%%=*} entry with ${pair#*=}"; exit 1; }
+          done
+          jq -e '.manifests | length == 2' <<<"$raw" > /dev/null
+          {
+            echo "stage_tag=$stage_tag"
+            echo "digest=$digest"
+            echo "amd64=$amd64"
+            echo "arm64=$arm64"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@v4.1.2
+
+      - name: Sign manifest list and per-architecture images
+        env:
+          DIGESTS: ${{ steps.list.outputs.digest }} ${{ steps.list.outputs.amd64 }} ${{ steps.list.outputs.arm64 }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          legacy=(--new-bundle-format=false --use-signing-config=false)
+          for digest in $DIGESTS; do
+            cosign sign --yes "${legacy[@]}" "${IMAGE}@${digest}"
+            if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+              cosign sign --yes "${legacy[@]}" --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${digest}"
+            fi
+          done
+
+      - name: Verify keyless signatures with cosign
+        env:
+          DIGESTS: ${{ steps.list.outputs.digest }} ${{ steps.list.outputs.amd64 }} ${{ steps.list.outputs.arm64 }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/node-image.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for digest in $DIGESTS; do
+            cosign verify "${IMAGE}@${digest}" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+            echo "${IMAGE}@${digest}: keyless signature verified"
+          done
+
+      - name: Attest SPDX SBOM (amd64)
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.list.outputs.amd64 }}
+          sbom-path: ${{ runner.temp }}/sboms/agentux-node-amd64.spdx.json
+          push-to-registry: true
+
+      - name: Attest SPDX SBOM (arm64)
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.list.outputs.arm64 }}
+          sbom-path: ${{ runner.temp }}/sboms/agentux-node-arm64.spdx.json
+          push-to-registry: true
+
+      - name: Promote public tags
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          DIGEST: ${{ steps.list.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tags="${GITHUB_REF_NAME#v} latest"
+          else
+            tags="main"
+          fi
+          for tag in $tags; do
+            skopeo copy --quiet --all --preserve-digests "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:${tag}"
+            for i in 1 2 3 4 5 6; do
+              got="$(skopeo inspect --raw "docker://${IMAGE}:${tag}" | sha256sum | cut -d' ' -f1)" && [ "$got" = "${DIGEST#sha256:}" ] && break
+              [ "$i" = 6 ] && { echo "::error::${IMAGE}:${tag} does not resolve to ${DIGEST}"; exit 1; }
+              sleep $((i * 5))
+            done
+            echo "${IMAGE}:${tag} -> ${DIGEST}"
+          done
+
+      - name: Summary
+        env:
+          STAGE_TAG: ${{ steps.list.outputs.stage_tag }}
+          DIGEST: ${{ steps.list.outputs.digest }}
+          AMD64: ${{ steps.list.outputs.amd64 }}
+          ARM64: ${{ steps.list.outputs.arm64 }}
+        run: |
+          {
+            echo "## Published \`${IMAGE}\`"
+            echo
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              promoted="\`${GITHUB_REF_NAME#v}\`, \`latest\`, \`${STAGE_TAG}\`"
+            elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              promoted="\`main\`, \`${STAGE_TAG}\`"
+            else
+              promoted="\`${STAGE_TAG}\`"
+            fi
+            echo "Pinned reference: \`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "| Entry | Digest |"
+            echo "|---|---|"
+            echo "| list (${promoted}) | \`${DIGEST}\` |"
+            echo "| linux/amd64 | \`${AMD64}\` |"
+            echo "| linux/arm64 | \`${ARM64}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -20,6 +20,32 @@ Pin `BASE_IMAGE` (and deployed `agentux-node` references) by `@sha256:` digest i
 - `antigravity` is excluded because it is not supported under `agents.isolation: required` (ADR 0024).
 - Pre-installed ACP adapters live in `/opt/agentux/acp` (`root:root`, `0755`, read-only), outside `/var/lib/agentux-node`, so persistent volumes never shadow them and runs cannot poison a shared writable cache. `agentux-harness` automatically resolves executable binaries from `${AGENTUX_ACP_DIR:-/opt/agentux/acp}/node_modules/.bin` and falls back to `npx -y` when absent.
 
+## Published images and verification
+
+`.github/workflows/node-image.yml` publishes multi-arch (`linux/amd64` and `linux/arm64`) images to `ghcr.io/agentux-os/agentux-node`:
+
+- Pushes to `main` publish `:main` and `:sha-<12>`.
+- Pushes of a `vX.Y.Z` tag matching `Cargo.toml` publish `:X.Y.Z`, `:latest`, and `:sha-<12>`.
+- Always pin deployments by manifest-list digest: `ghcr.io/agentux-os/agentux-node@sha256:<digest>`.
+
+Verify the keyless Fulcio/Rekor signature with `cosign`:
+
+```sh
+cosign verify \
+  --certificate-identity-regexp '^https://github\.com/agentux-os/agentux-core/\.github/workflows/node-image\.yml@refs/(heads/main|tags/v.*)$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/agentux-os/agentux-node@sha256:<digest>
+```
+
+Verify the SPDX SBOM attestation attached to each per-architecture image digest (`amd64` or `arm64`):
+
+```sh
+gh attestation verify \
+  oci://ghcr.io/agentux-os/agentux-node@sha256:<arch-digest> \
+  --owner agentux-os \
+  --predicate-type https://spdx.dev/Document
+```
+
 ## Runtime configuration
 
 Runs non-root as `uid/gid 10002` (distinct from `agentux-command`'s `10001`).

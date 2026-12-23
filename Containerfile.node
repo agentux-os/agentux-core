@@ -29,6 +29,14 @@ ARG HARNESSES=none
 # Exact pinned ACP adapters from crates/agentux-harness/src/spec.rs.
 ARG CLAUDE_ACP_PKG=@agentclientprotocol/claude-agent-acp@0.85.1
 ARG CODEX_ACP_PKG=@agentclientprotocol/codex-acp@2.1.1
+ARG AGENTUX_VERSION=""
+ARG AGENTUX_REVISION=""
+LABEL org.opencontainers.image.title="agentux-node" \
+      org.opencontainers.image.description="Lightweight headless AgentUX autonomous worker node" \
+      org.opencontainers.image.source="https://github.com/agentux-os/agentux-core" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${AGENTUX_VERSION}" \
+      org.opencontainers.image.revision="${AGENTUX_REVISION}"
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         git gh ripgrep jq ca-certificates bubblewrap passt findutils procps-ng shadow-utils \
