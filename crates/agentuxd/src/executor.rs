@@ -282,11 +282,13 @@ impl std::fmt::Debug for HeldSession {
 }
 
 type Script = Box<dyn Fn(&AgentTask) -> Result<AgentOutcome, String> + Send + Sync>;
+type HelperScript = Box<dyn Fn(&HelperTask) -> Result<String, String> + Send + Sync>;
 
 /// A scripted stand-in for agents. Every call is recorded. By default every
 /// agent step succeeds, reviews approve, and pull requests get a fake URL.
 pub struct FakeExecutor {
     script: Script,
+    helper_script: Option<HelperScript>,
     delay: Duration,
     calls: Mutex<Vec<AgentTask>>,
     pull_requests: Mutex<Vec<PullRequestTask>>,
@@ -337,11 +339,21 @@ impl FakeExecutor {
     ) -> Self {
         Self {
             script: Box::new(script),
+            helper_script: None,
             delay: Duration::ZERO,
             calls: Mutex::new(Vec::new()),
             pull_requests: Mutex::new(Vec::new()),
             helper_calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Scripts replies to read-only helper calls (`helper.ask`, `intake.draft`).
+    pub fn with_helper_script(
+        mut self,
+        script: impl Fn(&HelperTask) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.helper_script = Some(Box::new(script));
+        self
     }
 
     /// Waits this long before answering each call, to stand in for an agent
@@ -419,6 +431,9 @@ impl StepExecutor for FakeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(task.clone());
+            if let Some(script) = &self.helper_script {
+                return script(task);
+            }
             Ok(format!(
                 "(fake agent) This agentuxd runs with --fake-agents, so no real agent answered. With a signed-in {} the answer to \"{}\" would be here.",
                 task.harness,

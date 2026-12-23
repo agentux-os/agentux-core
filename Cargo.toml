@@ -26,7 +26,7 @@ base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = { version = "0.29", default-features = false }
 # AUXP, shared with agentux-command and tested against the protocol's schemas.
-auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "eaa2e02ca7a98c421ec478fbaece24a803556a81" }
+auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "e42e347168c2c2bf8e0bf6771f3c21c6e5691583" }
 jiff = "1"
 portable-pty = "0.9"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

@@ -336,6 +336,14 @@ impl Client {
         self.call(method::HELPER_ASK, params).await
     }
 
+    /// `intake.draft`: draft a guided mission intake proposal, read-only.
+    pub async fn draft_intake(
+        &mut self,
+        params: &rpc::IntakeDraft,
+    ) -> Result<rpc::IntakeDraftResult, ClientError> {
+        self.call(method::INTAKE_DRAFT, params).await
+    }
+
     /// What a run of `project_id` would do (`projects.describe`).
     pub async fn describe_project(
         &mut self,

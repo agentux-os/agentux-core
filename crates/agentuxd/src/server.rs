@@ -489,6 +489,7 @@ async fn handle(engine: &Engine, method: &str, params: Value) -> Result<Value, r
         }
         method::BUS_POST => to_value(engine.bus_post(parse(params)?)),
         method::HELPER_ASK => to_value(engine.ask_helper(parse(params)?).await),
+        method::INTAKE_DRAFT => to_value(engine.draft_intake(parse(params)?).await),
         method::SESSIONS_LIST => {
             let params: rpc::ListSessions = parse_or_default(params)?;
             to_value(engine.sessions(params.run_id.as_deref()))
