@@ -9,7 +9,8 @@ use agentux_fake_agent::{SESSION, Turn, acp, script};
 use agentux_harness::{
     AcpHarness, AcpSession, Decision, Error, Event, Events, FileDiff, Harness, HarnessSession,
     HarnessSpec, McpServer, PermissionHandler, PermissionRequest, PlanEntry, PlanStatus,
-    StopReason, ToolCall, ToolCallUpdate, ToolKind, ToolStatus, permission_handler,
+    SessionOptions, SignIn, StopReason, ToolCall, ToolCallUpdate, ToolKind, ToolStatus,
+    permission_handler,
 };
 use tokio::task::JoinHandle;
 
@@ -363,7 +364,6 @@ async fn harness_runs_in_cwd_with_env_and_exit_is_an_error() {
 #[tokio::test]
 async fn sessions_reopen_with_session_load_without_replaying_events() {
     use agentux_fake_agent::{REPLAYED, Setup};
-    use agentux_harness::SessionOptions;
 
     let loaded = Arc::new(Mutex::new(Vec::<String>::new()));
     let agent = script(|turn: Turn| async move {
@@ -479,4 +479,67 @@ async fn http_mcp_servers_go_only_to_agents_that_support_them() {
         }
         session.shutdown().await.unwrap();
     }
+}
+
+/// Opens a session with a fake agent, signed out or not, and `sign_in`.
+/// Returns the methods it was signed in with, and how opening it went.
+async fn open_signed_out(
+    signed_out: bool,
+    load: bool,
+    sign_in: Option<SignIn>,
+) -> (Vec<String>, Result<Vec<Event>, String>) {
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let (transport, _agent) = agentux_fake_agent::spawn_with(
+        script(|_| async { Ok(acp::StopReason::EndTurn) }),
+        agentux_fake_agent::Setup {
+            load_session: true,
+            auth_required: signed_out,
+            on_authenticate: Box::new({
+                let methods = Arc::clone(&methods);
+                move |request| {
+                    let method = request.method_id.0.to_string();
+                    methods.lock().unwrap().push(method);
+                }
+            }),
+            ..Default::default()
+        },
+    );
+    let options = SessionOptions {
+        load: load.then(|| "vendor-123".to_string()),
+        sign_in,
+        ..Default::default()
+    };
+    let opened = tokio::time::timeout(
+        TIMEOUT,
+        AcpSession::connect_with(
+            transport,
+            Path::new("/work/tree"),
+            &options,
+            permission_handler(|_| async { Decision::Deny }),
+        ),
+    )
+    .await
+    .expect("connect timed out")
+    .map(|(_session, mut events)| drain(&mut events))
+    .map_err(|e| e.to_string());
+    let methods = methods.lock().unwrap().clone();
+    (methods, opened)
+}
+
+#[tokio::test]
+async fn an_agent_without_a_login_of_its_own_is_signed_in() {
+    let sign_in = || Some(SignIn(acp::AuthenticateRequest::new("gateway")));
+    for load in [false, true] {
+        let (methods, opened) = open_signed_out(true, load, sign_in()).await;
+        assert_eq!(methods, ["gateway"], "load: {load}");
+        assert_eq!(opened, Ok(Vec::new()), "load: {load}");
+
+        // Its own login comes first.
+        let (methods, opened) = open_signed_out(false, load, sign_in()).await;
+        assert!(methods.is_empty(), "load: {load}");
+        assert!(opened.is_ok(), "load: {load}");
+    }
+    let (_, opened) = open_signed_out(true, false, None).await;
+    let error = opened.unwrap_err();
+    assert!(error.contains("Authentication required"), "{error}");
 }

@@ -1,6 +1,10 @@
 //! How each harness is launched as an ACP agent. The crate README records the
 //! source of every entry.
 
+use agent_client_protocol::v1::schema as acp;
+
+use crate::acp::SignIn;
+
 /// The command that starts a harness as an ACP agent speaking JSON-RPC on its
 /// stdin and stdout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +139,36 @@ impl HarnessSpec {
         }
     }
 
+    /// The ACP sign-in that gives the harness its API key, for one that
+    /// doesn't read it from the environment: Codex keeps to its own login.
+    ///
+    /// The adapter's `gateway` method takes the key as a header and keeps it
+    /// in memory. Its `api-key` method would write it to `auth.json`, as the
+    /// user's login. The key goes to `OPENAI_BASE_URL` when that is set.
+    pub fn sign_in(&self) -> Option<SignIn> {
+        if self.id != "codex" {
+            return None;
+        }
+        let var = |name: &str| {
+            let given = self.env.iter().rev().find(|(var, _)| var == name);
+            given
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let key = var("OPENAI_API_KEY")?;
+        let url = var("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let gateway = serde_json::json!({
+            "baseUrl": url,
+            // Codex turns on what only OpenAI's API has by this name.
+            "providerName": "OpenAI",
+            "headers": {"Authorization": format!("Bearer {key}")},
+        });
+        let meta = acp::Meta::from_iter([("gateway".to_string(), gateway)]);
+        Some(SignIn(acp::AuthenticateRequest::new("gateway").meta(meta)))
+    }
+
     /// The command line, for messages.
     pub fn command_line(&self) -> String {
         std::iter::once(self.command.as_str())
@@ -234,6 +268,25 @@ mod tests {
         assert!(on_path("sh"));
         assert!(on_path("/bin/sh"));
         assert!(!on_path("agentux-no-such-program"));
+    }
+
+    #[test]
+    fn only_codex_is_signed_in_over_acp_and_its_key_is_not_printed() {
+        let with_key = |id: &str| {
+            let mut spec = HarnessSpec::find(id).unwrap();
+            spec.env = vec![
+                ("OPENAI_API_KEY".into(), " sk-test\n".into()),
+                ("OPENAI_BASE_URL".into(), "https://proxy.example/v1".into()),
+            ];
+            spec.sign_in()
+        };
+        assert_eq!(with_key("claude-code"), None);
+        assert_eq!(with_key("opencode"), None);
+        let sign_in = with_key("codex").unwrap();
+        assert_eq!(format!("{sign_in:?}"), "SignIn(gateway)");
+        let gateway = &sign_in.0.meta.unwrap()["gateway"];
+        assert_eq!(gateway["headers"]["Authorization"], "Bearer sk-test");
+        assert_eq!(gateway["baseUrl"], "https://proxy.example/v1");
     }
 
     #[test]

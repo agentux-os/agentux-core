@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::ConnectionTo;
@@ -213,6 +214,11 @@ pub struct Setup {
     pub on_load_session: Box<dyn Fn(&str) + Send + Sync>,
     /// Advertise `mcpCapabilities.http`.
     pub mcp_http: bool,
+    /// Refuse `session/new` and `session/load` with `auth_required` until an
+    /// `authenticate` request.
+    pub auth_required: bool,
+    /// Called with each `authenticate` request.
+    pub on_authenticate: Box<dyn Fn(&acp::AuthenticateRequest) + Send + Sync>,
 }
 
 /// The history a loaded session replays.
@@ -227,6 +233,8 @@ impl Default for Setup {
             load_session: false,
             on_load_session: Box::new(|_| {}),
             mcp_http: false,
+            auth_required: false,
+            on_authenticate: Box::new(|_| {}),
         }
     }
 }
@@ -243,7 +251,10 @@ pub fn spawn_with(
         load_session,
         on_load_session,
         mcp_http,
+        auth_required,
+        on_authenticate,
     } = setup;
+    let signed_out = Arc::new(AtomicBool::new(auth_required));
     let model_option = (!models.is_empty()).then(|| {
         acp::SessionConfigOption::select(
             "model",
@@ -279,13 +290,29 @@ pub fn spawn_with(
         )
         .on_receive_request(
             {
+                let signed_out = Arc::clone(&signed_out);
+                async move |request: acp::AuthenticateRequest, responder, _cx| {
+                    on_authenticate(&request);
+                    signed_out.store(false, Ordering::SeqCst);
+                    responder.respond(acp::AuthenticateResponse::new())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
                 let cwd = Arc::clone(&cwd);
+                let signed_out = Arc::clone(&signed_out);
                 async move |request: acp::LoadSessionRequest,
                             responder,
                             cx: ConnectionTo<Client>| {
                     if !load_session {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    }
+                    if signed_out.load(Ordering::SeqCst) {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
                     on_load_session(&request.session_id.0);
                     *cwd.lock().unwrap() = request.cwd;
@@ -304,6 +331,10 @@ pub fn spawn_with(
             {
                 let cwd = Arc::clone(&cwd);
                 async move |request: acp::NewSessionRequest, responder, _cx| {
+                    if signed_out.load(Ordering::SeqCst) {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
+                    }
                     on_new_session(&request);
                     *cwd.lock().unwrap() = request.cwd;
                     responder.respond(

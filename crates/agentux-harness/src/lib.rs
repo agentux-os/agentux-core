@@ -20,7 +20,7 @@ mod acp;
 mod sandbox;
 mod spec;
 
-pub use acp::{AcpHarness, AcpSession, ModelSelection, SessionOptions};
+pub use acp::{AcpHarness, AcpSession, ModelSelection, SessionOptions, SignIn};
 pub use sandbox::HarnessSandbox;
 pub use spec::HarnessSpec;
 

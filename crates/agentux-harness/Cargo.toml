@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 agent-client-protocol.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["compat"] }
 
@@ -16,7 +17,6 @@ tokio-util = { workspace = true, features = ["compat"] }
 rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 agentux-fake-agent.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }

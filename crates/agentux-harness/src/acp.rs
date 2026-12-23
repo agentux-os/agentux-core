@@ -53,6 +53,21 @@ pub struct SessionOptions {
     /// `_meta` of `session/new` and `session/load`, for an adapter's own
     /// options (Claude Code's `claudeCode.options.plugins`).
     pub meta: Option<acp::Meta>,
+    /// Sent when the agent has no sign-in of its own (it answers
+    /// `session/new` or `session/load` with `auth_required`), which is then
+    /// asked again.
+    pub sign_in: Option<SignIn>,
+}
+
+/// An ACP `authenticate` request. It may carry a key, which `Debug` leaves
+/// out.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignIn(pub acp::AuthenticateRequest);
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SignIn({})", self.0.method_id.0)
+    }
 }
 
 /// What became of the model asked for in [`SessionOptions::model`].
@@ -73,10 +88,11 @@ pub enum ModelSelection {
 
 impl AcpHarness {
     pub fn new(spec: HarnessSpec) -> Self {
-        Self {
-            spec,
-            options: SessionOptions::default(),
-        }
+        let options = SessionOptions {
+            sign_in: spec.sign_in(),
+            ..SessionOptions::default()
+        };
+        Self { spec, options }
     }
 
     /// MCP servers to attach to every session this harness starts, e.g. the
@@ -267,30 +283,19 @@ impl AcpSession {
             .cloned()
             .partition(|server| server.url.is_none() || http);
         let unsupported_mcp: Vec<String> = unsupported_mcp.into_iter().map(|s| s.name).collect();
-        let (session_id, config_options) = match &options.load {
-            None => {
-                let session = connection
-                    .send_request(new_session_request(cwd, &mcp_servers, options))
+        if options.load.is_some() && !can_load {
+            return Err(Error::LoadUnsupported);
+        }
+        let open = || open_session(&connection, cwd, &mcp_servers, options, &replaying);
+        let (session_id, config_options) = match (open().await, &options.sign_in) {
+            (Err(e), Some(sign_in)) if e.code == acp::ErrorCode::AuthRequired => {
+                connection
+                    .send_request(sign_in.0.clone())
                     .block_task()
                     .await?;
-                (session.session_id, session.config_options)
+                open().await?
             }
-            Some(_) if !can_load => return Err(Error::LoadUnsupported),
-            Some(id) => {
-                let session_id = acp::SessionId::new(id.clone());
-                replaying.store(true, Ordering::SeqCst);
-                let loaded = connection
-                    .send_request(
-                        acp::LoadSessionRequest::new(session_id.clone(), cwd)
-                            .mcp_servers(acp_mcp_servers(&mcp_servers))
-                            .additional_directories(options.additional_directories.clone())
-                            .meta(options.meta.clone()),
-                    )
-                    .block_task()
-                    .await;
-                replaying.store(false, Ordering::SeqCst);
-                (session_id, loaded?.config_options)
-            }
+            (opened, _) => opened?,
         };
         let model = match &options.model {
             None => ModelSelection::Default,
@@ -341,6 +346,36 @@ impl AcpSession {
     pub fn unsupported_mcp_servers(&self) -> &[String] {
         &self.unsupported_mcp
     }
+}
+
+/// Creates the session, or reopens the one in [`SessionOptions::load`].
+async fn open_session(
+    connection: &ConnectionTo<Agent>,
+    cwd: &Path,
+    mcp_servers: &[McpServer],
+    options: &SessionOptions,
+    replaying: &AtomicBool,
+) -> agent_client_protocol::Result<(acp::SessionId, Option<Vec<acp::SessionConfigOption>>)> {
+    let Some(id) = &options.load else {
+        let session = connection
+            .send_request(new_session_request(cwd, mcp_servers, options))
+            .block_task()
+            .await?;
+        return Ok((session.session_id, session.config_options));
+    };
+    let session_id = acp::SessionId::new(id.clone());
+    replaying.store(true, Ordering::SeqCst);
+    let loaded = connection
+        .send_request(
+            acp::LoadSessionRequest::new(session_id.clone(), cwd)
+                .mcp_servers(acp_mcp_servers(mcp_servers))
+                .additional_directories(options.additional_directories.clone())
+                .meta(options.meta.clone()),
+        )
+        .block_task()
+        .await;
+    replaying.store(false, Ordering::SeqCst);
+    Ok((session_id, loaded?.config_options))
 }
 
 /// Selects `model` through the session's model config option.

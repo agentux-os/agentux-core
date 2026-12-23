@@ -132,6 +132,7 @@ impl Launcher for BusLauncher {
                 load: spec.load.map(str::to_string),
                 additional_directories: spec.additional_directories.to_vec(),
                 meta: spec.meta.cloned(),
+                sign_in: None,
             };
             AcpSession::connect_with(transport, spec.cwd, &options, permissions)
                 .await
