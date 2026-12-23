@@ -42,7 +42,7 @@ impl HarnessSpec {
             Self::new("opencode", "opencode", &["acp"]),
             Self {
                 experimental: true,
-                ..Self::new("antigravity", "agy-acp-server", &["--uid="])
+                ..Self::new("antigravity", "agy", &["acp", "--process-per-session"])
             },
         ]
     }
@@ -128,9 +128,9 @@ impl HarnessSpec {
                     var("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from);
                 file(data.join("opencode/auth.json")).then_some(true)
             }
-            "antigravity" => {
-                file(home.join(".gemini/antigravity-cli/antigravity-oauth-token")).then_some(true)
-            }
+            "antigravity" => (file(home.join(".gemini/antigravity-cli/antigravity-oauth-token"))
+                || var("GEMINI_API_KEY").is_some())
+            .then_some(true),
             _ => None,
         }
     }
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(cli("claude-code"), "claude");
         assert_eq!(cli("codex"), "codex");
         assert_eq!(cli("opencode"), "opencode");
-        assert_eq!(cli("antigravity"), "agy-acp-server");
+        assert_eq!(cli("antigravity"), "agy");
     }
 
     #[cfg(unix)]

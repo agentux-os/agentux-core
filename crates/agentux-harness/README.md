@@ -19,7 +19,7 @@ How each harness is launched as an ACP agent, as of 2026-10-03. Versions are pin
 | `claude-code` | `npx -y @agentclientprotocol/claude-agent-acp@0.85.1` | Adapter (Claude Agent SDK), maintained under the ACP org. It replaces `@zed-industries/claude-code-acp`, which is deprecated. | [registry entry](https://github.com/agentclientprotocol/registry/blob/main/claude-acp/agent.json), [repo](https://github.com/agentclientprotocol/claude-agent-acp) |
 | `codex` | `npx -y @agentclientprotocol/codex-acp@2.1.1` | Adapter around Codex, maintained under the ACP org. It replaces `@zed-industries/codex-acp`, which is deprecated. | [registry entry](https://github.com/agentclientprotocol/registry/blob/main/codex-acp/agent.json), [repo](https://github.com/agentclientprotocol/codex-acp) |
 | `opencode` | `opencode acp` | Native | [registry entry](https://github.com/agentclientprotocol/registry/blob/main/opencode/agent.json), [docs](https://opencode.ai/docs/acp/) |
-| `antigravity` (experimental) | `agy-acp-server --uid=` | Separate ACP server binary from Google (`agy_acp_server.par`, proprietary), downloaded from `dl.google.com`; it is not the `agy` CLI. On AgentUX OS, first-login installs it and links it as `~/.local/bin/agy-acp-server`; elsewhere, put it on `PATH` under that name. | [registry entry](https://github.com/agentclientprotocol/registry/blob/main/antigravity-acp/agent.json) |
+| `antigravity` (experimental) | `agy acp --process-per-session` | Native, in the `agy` CLI (seen in 1.6.2; proprietary). It replaces the separate `agy-acp-server` download. | [registry entry](https://github.com/agentclientprotocol/registry/blob/main/antigravity-acp/agent.json) |
 
 ### AUXP execution activity coverage
 
@@ -46,9 +46,11 @@ Only generic summaries, normalized tool names and the ACP tool-call ID cross int
 
 The command lines were checked against the `--help` of Claude Code 2.1.257, Codex CLI 0.153.2 and OpenCode 1.18.34. Antigravity has no such command.
 
-Antigravity stays experimental: the `agy` CLI's headless mode hangs without a TTY ([google-antigravity/antigravity-cli#318](https://github.com/google-antigravity/antigravity-cli/issues/318)), so there is no fallback, and the ACP server has not been tried with AgentUX. The `--uid=` argument comes from the registry's Linux entry and is undocumented.
+Antigravity stays experimental: the `agy` CLI's headless mode hangs without a TTY ([google-antigravity/antigravity-cli#318](https://github.com/google-antigravity/antigravity-cli/issues/318)), so there is no fallback, and AgentUX has only been tried with it against a stand-in for the Gemini API. `--process-per-session` comes from the registry's entry.
 
 Each harness uses the login the user set up for it (ADR 0002); nothing here handles credentials.
+
+Antigravity ignores `GEMINI_API_KEY` until it gets ACP's `authenticate` with `gemini-api-key`, and then keeps that choice in `~/.gemini/antigravity-cli/cache/acp-auth-state.json`. So `agentuxd` asks for it only when Antigravity refuses the session for lack of a sign-in (`SessionOptions::authenticate_if_refused`); a Google sign-in that works stays in use.
 
 ### Catalog skills
 

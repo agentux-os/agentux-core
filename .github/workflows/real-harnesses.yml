@@ -11,7 +11,7 @@ name: real harnesses
 #   codex        OPENAI_API_KEY
 #   antigravity  AGENTUX_E2E_ANTIGRAVITY_TOKEN (its OAuth token file), and the
 #                variable ANTIGRAVITY_INSTALL (the command that installs
-#                agy-acp-server)
+#                agy)
 # Pull requests (optional): variable AGENTUX_E2E_REPO (owner/name of a
 # sandbox repository) and secret AGENTUX_E2E_GITHUB_TOKEN (contents and pull
 # requests on it). Without them the pipeline stops after the review.
