@@ -103,6 +103,11 @@ impl Launcher for HarnessLauncher {
                 .unwrap_or_default();
             harness.env.extend(keys);
             harness.env.extend(spec.env.iter().cloned());
+            // Antigravity uses the key only once asked to, and remembers that:
+            // asked only when it has no sign-in, a Google one stays in use.
+            let if_refused = (harness.id == "antigravity"
+                && has_key(&harness.env, "GEMINI_API_KEY"))
+            .then(|| "gemini-api-key".to_string());
             let mut authenticate: Option<String> = None;
             let mut guard: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
             if let Some(profile) = spec.sandbox {
@@ -134,7 +139,8 @@ impl Launcher for HarnessLauncher {
                 .with_model(spec.model.map(str::to_string))
                 .with_load(spec.load.map(str::to_string))
                 .with_skills(spec.additional_directories.to_vec(), spec.meta.cloned())
-                .with_authenticate(authenticate);
+                .with_authenticate(authenticate)
+                .with_authenticate_if_refused(if_refused);
             if let Some(guard) = guard {
                 acp = acp.with_guard(guard);
             }
@@ -146,10 +152,16 @@ impl Launcher for HarnessLauncher {
 }
 
 fn has_codex_api_key(env: &[(String, String)]) -> bool {
+    has_key(env, "OPENAI_API_KEY")
+}
+
+/// Whether the harness gets a key in `var`: from `env`, or the daemon's own
+/// environment.
+fn has_key(env: &[(String, String)], var: &str) -> bool {
     env.iter()
-        .find(|(k, _)| k == "OPENAI_API_KEY")
+        .find(|(k, _)| k == var)
         .is_some_and(|(_, v)| !v.is_empty())
-        || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
 
 fn codex_host_auth_exists(env: &[(String, String)]) -> bool {

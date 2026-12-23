@@ -220,7 +220,7 @@ SH
 echo "0.0.0 (fake)"
 SH
     local cli
-    for cli in claude codex agy-acp-server; do
+    for cli in claude codex agy; do
         printf '#!/bin/sh\necho "0.0.0 (fake)"\n' >"$fakebin/$cli"
     done
     chmod +x "$fakebin"/*
