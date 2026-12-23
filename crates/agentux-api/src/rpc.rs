@@ -85,6 +85,8 @@ pub mod method {
     /// A one-off, read-only question for the cockpit's helper, answered by
     /// the user's own harness ([`super::HelperAsk`]).
     pub const HELPER_ASK: &str = "helper.ask";
+    /// Read-only mission intake drafting ([`super::IntakeDraft`], agentux ADR 0028 option 1).
+    pub const INTAKE_DRAFT: &str = "intake.draft";
     /// Server-to-client notification: output of a terminal this connection
     /// opened or attached, [`super::TerminalOutput`].
     pub const TERMINAL_OUTPUT: &str = "terminal_output";
@@ -865,6 +867,59 @@ pub struct HelperAnswer {
     /// The harness that answered.
     pub harness: String,
     pub answer: String,
+}
+
+/// One startable mission passed to `intake.draft`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeDraftMission {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub success_criteria: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_harnesses: Vec<String>,
+}
+
+/// Params of `intake.draft`: draft a guided mission intake proposal, read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeDraft {
+    pub goal: String,
+    pub missions: Vec<IntakeDraftMission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+}
+
+/// Suggested guided intake form fields returned by `intake.draft`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeDraftProposal {
+    pub mission_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+}
+
+/// Result of `intake.draft`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeDraftResult {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<IntakeDraftProposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
 }
 
 /// Result of `bus.post`.

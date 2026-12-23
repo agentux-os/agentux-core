@@ -357,7 +357,7 @@ dependencies = [
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=eaa2e02ca7a98c421ec478fbaece24a803556a81#eaa2e02ca7a98c421ec478fbaece24a803556a81"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=e42e347168c2c2bf8e0bf6771f3c21c6e5691583#e42e347168c2c2bf8e0bf6771f3c21c6e5691583"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

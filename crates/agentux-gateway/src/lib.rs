@@ -548,7 +548,7 @@ impl Negotiated {
 
 /// Optional node metadata advertised to Command in `node.hello` and
 /// `node.heartbeat` (ADR 0032 Phase 2).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeMetadata {
     /// `workstation` or `autonomous_container`.
     pub node_kind: Option<String>,
@@ -556,6 +556,19 @@ pub struct NodeMetadata {
     pub max_active_runs: Option<usize>,
     /// Whether `agentuxd` runs with `--auto-approve-permissions`.
     pub auto_approve_permissions: Option<bool>,
+    /// Whether `node.hello` advertises `intake.draft.v1` (false when node policy denies it).
+    pub allow_intake_draft: bool,
+}
+
+impl Default for NodeMetadata {
+    fn default() -> Self {
+        Self {
+            node_kind: None,
+            max_active_runs: None,
+            auto_approve_permissions: None,
+            allow_intake_draft: true,
+        }
+    }
 }
 
 impl NodeMetadata {
@@ -592,6 +605,7 @@ impl NodeMetadata {
             node_kind,
             max_active_runs,
             auto_approve_permissions,
+            ..Default::default()
         };
         metadata.validate()?;
         Ok(metadata)
@@ -784,6 +798,9 @@ impl Messages {
         // A node can hold a key and present a certificate (agentux ADR
         // 0031): Command accepts it when it has a node CA.
         capabilities.push(auxp::certificate::CAPABILITY);
+        if self.metadata.allow_intake_draft {
+            capabilities.push(auxp::intake::CAPABILITY);
+        }
         let mut params = json!({
             "capabilities": capabilities,
             "agentuxVersion": agentux_version,
@@ -1788,6 +1805,12 @@ pub async fn run_with_options(
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     metadata.validate()?;
+    let mut metadata = metadata;
+    if let Some(options) = commands.as_ref()
+        && options.policy.decide(auxp::intake::METHOD) == policy::Decision::Deny
+    {
+        metadata.allow_intake_draft = false;
+    }
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<channel::Out>();
     let negotiated = Negotiated::default();
     let draining = commands
@@ -2438,6 +2461,7 @@ mod tests {
             node_kind: Some("autonomous_container".into()),
             max_active_runs: Some(2),
             auto_approve_permissions: Some(false),
+            ..Default::default()
         };
         metadata.validate().unwrap();
 

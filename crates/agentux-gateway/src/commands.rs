@@ -1109,6 +1109,43 @@ pub async fn handle(
     // Protocol ADR 0020: a read of immutable content, answered only on a
     // connection that negotiated the whole artifact lifecycle. It changes
     // nothing, so it is neither a recorded command lifecycle nor cached.
+    if method == auxp::intake::METHOD {
+        let accepted = accepted.get();
+        let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+        if let Err(reason) = auxp::validate_with_capabilities(request, &accepted) {
+            return none(error(&id, DENIED, &reason));
+        }
+        if policy.decide(method) != Decision::Allow {
+            return none(error(&id, DENIED, REASON_DENIED_BY_POLICY));
+        }
+        let parsed: auxp::intake::DraftParams = match serde_json::from_value(params.clone()) {
+            Ok(p) => p,
+            Err(e) => return none(error(&id, INVALID_PARAMS, &e.to_string())),
+        };
+        if let Err(reason) = auxp::intake::validate_params(&parsed) {
+            return none(error(&id, INVALID_PARAMS, &reason));
+        }
+        let req = agentux_api::rpc::IntakeDraft {
+            goal: parsed.goal,
+            missions: parsed
+                .missions
+                .into_iter()
+                .map(|m| agentux_api::rpc::IntakeDraftMission {
+                    id: m.id,
+                    name: m.name,
+                    area: m.area,
+                    success_criteria: m.success_criteria,
+                    required_harnesses: m.required_harnesses,
+                })
+                .collect(),
+            repositories: parsed.repositories,
+            nodes: parsed.nodes,
+        };
+        return none(match client.draft_intake(&req).await {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(e) => error(&id, FAILED, &e.to_string()),
+        });
+    }
     if method == "artifact.get" {
         let accepted = accepted.get();
         let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
