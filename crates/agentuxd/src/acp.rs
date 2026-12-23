@@ -103,21 +103,110 @@ impl Launcher for HarnessLauncher {
                 .unwrap_or_default();
             harness.env.extend(keys);
             harness.env.extend(spec.env.iter().cloned());
+            let mut authenticate: Option<String> = None;
+            let mut guard: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
             if let Some(profile) = spec.sandbox {
+                let mut profile = profile.clone();
+                if harness.id == "codex"
+                    && !profile.has_host_credential()
+                    && has_codex_api_key(&harness.env)
+                {
+                    profile.ephemeral_auth = true;
+                    authenticate = Some("api-key".to_string());
+                }
                 let (program, args) = profile.command(&harness.command, &harness.args);
                 harness.command = program;
                 harness.args = args;
+            } else if harness.id == "codex"
+                && !codex_host_auth_exists(&harness.env)
+                && has_codex_api_key(&harness.env)
+            {
+                let temp = ephemeral_codex_home()
+                    .map_err(|e| format!("cannot create ephemeral CODEX_HOME: {e}"))?;
+                let path = temp.path().to_string_lossy().into_owned();
+                harness.env.retain(|(k, _)| k != "CODEX_HOME");
+                harness.env.push(("CODEX_HOME".to_string(), path));
+                guard = Some(Arc::new(temp));
+                authenticate = Some("api-key".to_string());
             }
-            AcpHarness::new(harness)
+            let mut acp = AcpHarness::new(harness)
                 .with_mcp_servers(spec.mcp_servers.to_vec())
                 .with_model(spec.model.map(str::to_string))
                 .with_load(spec.load.map(str::to_string))
                 .with_skills(spec.additional_directories.to_vec(), spec.meta.cloned())
-                .start(spec.cwd, permissions)
+                .with_authenticate(authenticate);
+            if let Some(guard) = guard {
+                acp = acp.with_guard(guard);
+            }
+            acp.start(spec.cwd, permissions)
                 .await
                 .map_err(|e| e.to_string())
         })
     }
+}
+
+fn has_codex_api_key(env: &[(String, String)]) -> bool {
+    env.iter()
+        .find(|(k, _)| k == "OPENAI_API_KEY")
+        .is_some_and(|(_, v)| !v.is_empty())
+        || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+}
+
+fn codex_host_auth_exists(env: &[(String, String)]) -> bool {
+    let dir = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CODEX_HOME")
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    dir.is_some_and(|d| d.join("auth.json").is_file())
+}
+
+/// Creates a `0700` per-session directory for Codex's `auth.json` when using
+/// an API key outside Bubblewrap, preferring RAM-backed directories.
+fn ephemeral_codex_home() -> std::io::Result<tempfile::TempDir> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg));
+    }
+    candidates.push(PathBuf::from("/dev/shm"));
+    candidates.push(std::env::temp_dir());
+    let mut last_err = None;
+    for base in candidates {
+        if !base.is_dir() {
+            continue;
+        }
+        match tempfile::Builder::new()
+            .prefix("agentux-codex-")
+            .tempdir_in(&base)
+        {
+            Ok(dir) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(dir);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no writable directory for ephemeral CODEX_HOME",
+        )
+    }))
 }
 
 type HostSlot = Arc<Mutex<Option<Arc<dyn StepHost>>>>;
@@ -1307,5 +1396,49 @@ fn excerpt(text: &str) -> String {
     match line.char_indices().nth(100) {
         Some((i, _)) => format!("{}…", &line[..i]),
         None => line.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod codex_auth_tests {
+    use super::*;
+
+    #[test]
+    fn codex_api_key_detection_checks_env_slice() {
+        assert!(has_codex_api_key(&[(
+            "OPENAI_API_KEY".into(),
+            "sk-test".into()
+        )]));
+        assert!(
+            !has_codex_api_key(&[("OPENAI_API_KEY".into(), "".into())])
+                || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+        );
+    }
+
+    #[test]
+    fn codex_host_auth_exists_respects_codex_home_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = vec![(
+            "CODEX_HOME".to_string(),
+            dir.path().to_string_lossy().into_owned(),
+        )];
+        assert!(!codex_host_auth_exists(&env));
+        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
+        assert!(codex_host_auth_exists(&env));
+    }
+
+    #[test]
+    fn ephemeral_codex_home_is_private_and_cleaned_on_drop() {
+        let dir = ephemeral_codex_home().unwrap();
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "unexpected mode {mode:o}");
+        }
+        drop(dir);
+        assert!(!path.exists());
     }
 }

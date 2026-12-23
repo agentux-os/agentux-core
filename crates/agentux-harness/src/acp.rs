@@ -33,6 +33,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 pub struct AcpHarness {
     spec: HarnessSpec,
     options: SessionOptions,
+    guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// How sessions are set up besides their working directory.
@@ -53,6 +54,9 @@ pub struct SessionOptions {
     /// `_meta` of `session/new` and `session/load`, for an adapter's own
     /// options (Claude Code's `claudeCode.options.plugins`).
     pub meta: Option<acp::Meta>,
+    /// Auth method ID to send via ACP `authenticate` after `initialize`,
+    /// when the agent advertises it as an agent-handled method (not terminal).
+    pub authenticate: Option<String>,
 }
 
 /// What became of the model asked for in [`SessionOptions::model`].
@@ -76,6 +80,7 @@ impl AcpHarness {
         Self {
             spec,
             options: SessionOptions::default(),
+            guard: None,
         }
     }
 
@@ -110,6 +115,20 @@ impl AcpHarness {
         self
     }
 
+    /// Authentication method ID to send via ACP `authenticate` after
+    /// `initialize`, when advertised as an agent auth method.
+    pub fn with_authenticate(mut self, method_id: Option<String>) -> Self {
+        self.options.authenticate = method_id;
+        self
+    }
+
+    /// Keeps `guard` alive for the lifetime of the started session (dropped
+    /// after the agent process exits, or immediately if starting fails).
+    pub fn with_guard(mut self, guard: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
     pub fn spec(&self) -> &HarnessSpec {
         &self.spec
     }
@@ -131,6 +150,7 @@ impl Harness for AcpHarness {
         let (mut session, events) =
             AcpSession::connect_with(transport, cwd, &self.options, permissions).await?;
         session.process = Some(process);
+        session._guard = self.guard.clone();
         Ok((session, events))
     }
 }
@@ -151,6 +171,8 @@ pub struct AcpSession {
     can_load: bool,
     /// MCP servers left out because the agent can't use their transport.
     unsupported_mcp: Vec<String>,
+    /// Resource kept alive until after the agent process exits.
+    _guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl AcpSession {
@@ -258,6 +280,16 @@ impl AcpSession {
             )
             .block_task()
             .await?;
+        if let Some(method_id) = &options.authenticate
+            && initialized.auth_methods.iter().any(|m| {
+                matches!(m, acp::AuthMethod::Agent(_)) && m.id().0.as_ref() == method_id.as_str()
+            })
+        {
+            connection
+                .send_request(acp::AuthenticateRequest::new(method_id.clone()))
+                .block_task()
+                .await?;
+        }
         let can_load = initialized.agent_capabilities.load_session;
         // HTTP MCP servers go only to agents that say they can use them.
         let http = initialized.agent_capabilities.mcp_capabilities.http;
@@ -311,6 +343,7 @@ impl AcpSession {
                 model,
                 can_load,
                 unsupported_mcp,
+                _guard: None,
             },
             events,
         ))
@@ -428,6 +461,7 @@ impl HarnessSession for AcpSession {
             close,
             task,
             process,
+            _guard,
             ..
         } = self;
         let _ = close.send(());
@@ -439,6 +473,7 @@ impl HarnessSession for AcpSession {
         if let Some(process) = process {
             process.wait_or_kill(EXIT_GRACE).await;
         }
+        drop(_guard);
         result
     }
 }
@@ -774,5 +809,93 @@ mod tests {
             Some("always")
         );
         assert_eq!(selected(select_option(&all[..2], Decision::Deny)), None);
+    }
+
+    #[tokio::test]
+    async fn authenticate_runs_only_for_advertised_agent_methods() {
+        use std::sync::atomic::AtomicUsize;
+
+        let authed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&authed);
+        let (transport, _agent) = agentux_fake_agent::spawn_with(
+            agentux_fake_agent::script(|_| async { Ok(acp::StopReason::EndTurn) }),
+            agentux_fake_agent::Setup {
+                auth_methods: vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+                    "api-key", "API key",
+                ))],
+                require_auth: Some("api-key".into()),
+                on_authenticate: Box::new(move |m| seen.lock().unwrap().push(m.to_string())),
+                ..Default::default()
+            },
+        );
+        let deny = crate::permission_handler(|_| async { Decision::Deny });
+        let err = match AcpSession::connect_with(
+            transport,
+            Path::new("/w"),
+            &SessionOptions::default(),
+            deny.clone(),
+        )
+        .await
+        {
+            Ok(_) => panic!("expected authentication error without authenticate option"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("Authentication"), "{err}");
+
+        let (transport, _agent) = agentux_fake_agent::spawn_with(
+            agentux_fake_agent::script(|_| async { Ok(acp::StopReason::EndTurn) }),
+            agentux_fake_agent::Setup {
+                auth_methods: vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+                    "api-key", "API key",
+                ))],
+                require_auth: Some("api-key".into()),
+                on_authenticate: Box::new({
+                    let authed = Arc::clone(&authed);
+                    move |m| authed.lock().unwrap().push(m.to_string())
+                }),
+                ..Default::default()
+            },
+        );
+        let (session, _events) = AcpSession::connect_with(
+            transport,
+            Path::new("/w"),
+            &SessionOptions {
+                authenticate: Some("api-key".into()),
+                ..SessionOptions::default()
+            },
+            deny.clone(),
+        )
+        .await
+        .expect("should authenticate and open session");
+        assert_eq!(*authed.lock().unwrap(), ["api-key"]);
+        let _ = session.shutdown().await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let (transport, _agent) = agentux_fake_agent::spawn_with(
+            agentux_fake_agent::script(|_| async { Ok(acp::StopReason::EndTurn) }),
+            agentux_fake_agent::Setup {
+                auth_methods: vec![acp::AuthMethod::Terminal(acp::AuthMethodTerminal::new(
+                    "api-key", "API key",
+                ))],
+                on_authenticate: Box::new(move |_| {
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+                ..Default::default()
+            },
+        );
+        let (session, _events) = AcpSession::connect_with(
+            transport,
+            Path::new("/w"),
+            &SessionOptions {
+                authenticate: Some("api-key".into()),
+                ..SessionOptions::default()
+            },
+            deny,
+        )
+        .await
+        .expect("terminal auth methods should not block or be sent");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let _ = session.shutdown().await;
     }
 }

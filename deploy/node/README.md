@@ -27,7 +27,7 @@ Pin `BASE_IMAGE` (and deployed `agentux-node` references) by `@sha256:` digest i
 - Pushes to `main` publish `:main` and `:sha-<12>`.
 - Pushes of a `vX.Y.Z` tag matching `Cargo.toml` publish `:X.Y.Z`, `:latest`, and `:sha-<12>`.
 - The same tags ending in `-codex` (`:latest-codex`, `:X.Y.Z-codex`, …) are the image with Codex.
-- Codex doesn't use a key from `CREDENTIALS_DIRECTORY` yet. Sign it in once on the node; the key is kept in its volume: `podman exec -i <node> codex login --with-api-key < key-file`.
+- Providing `OPENAI_API_KEY` through `CREDENTIALS_DIRECTORY` (or the daemon's environment) authenticates Codex automatically over ACP using an ephemeral tmpfs `CODEX_HOME` so `auth.json` is never written to disk; you can also sign in interactively once with `podman exec -i <node> codex login --with-api-key < key-file`.
 - The tags without a suffix have **no agent**: such a node connects to Command but can't run an agent step. Use them as a base image.
 - There is no published image with Claude Code, which has its own [terms](https://code.claude.com/docs/en/legal-and-compliance): build it with `HARNESSES=claude-code` as above.
 - Always pin deployments by manifest-list digest: `ghcr.io/agentux-os/agentux-node@sha256:<digest>`.

@@ -41,7 +41,7 @@ impl HarnessSandbox {
             // Codex keeps its config, sessions and auth.json under CODEX_HOME.
             "codex" => Some(Self {
                 state_env: &[("CODEX_HOME", "")],
-                state_dirs: &[""],
+                state_dirs: &["", "sessions"],
                 credential: Some((".codex/auth.json", "auth.json")),
                 install: &[],
             }),

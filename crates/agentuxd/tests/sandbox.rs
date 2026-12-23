@@ -446,3 +446,25 @@ fn allowed_extra_paths_are_readable_and_nothing_else_is() {
         assert!(out.contains(expected), "missing {expected:?} in {out}");
     }
 }
+
+#[test]
+fn ephemeral_auth_keeps_auth_json_off_disk_and_persists_sessions() {
+    if !available(AgentNetwork::None) {
+        return;
+    }
+    let s = setup();
+    std::fs::remove_file(s.home.join(".codex/auth.json")).unwrap();
+    let mut p = profile(&s, AgentNetwork::None);
+    p.ephemeral_auth = true;
+    ok(&run(
+        &p,
+        "printf '{\"OPENAI_API_KEY\":\"sk-ephemeral\"}' > \"$CODEX_HOME/auth.json\" && \
+         printf '{\"turn\":1}\\n' > \"$CODEX_HOME/sessions/rollout.jsonl\"",
+    ));
+    let state = p.state_dir();
+    assert!(!state.join("auth.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(state.join("sessions/rollout.jsonl")).unwrap(),
+        "{\"turn\":1}\n"
+    );
+}
