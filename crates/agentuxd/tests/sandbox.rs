@@ -325,14 +325,68 @@ fn outbound_cannot_reach_the_hosts_loopback() {
     );
 }
 
+/// A node container runs the daemon with no-new-privileges (ADR 0032).
 #[test]
-fn nothing_outlives_the_sandbox() {
-    if !available(AgentNetwork::None) {
+fn outbound_works_under_no_new_privileges() {
+    if !available(AgentNetwork::Outbound) {
         return;
     }
     let s = setup();
-    let p = profile(&s, AgentNetwork::None);
-    let marker = format!("{}", 3000 + std::process::id() % 1000);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut p = profile(&s, AgentNetwork::Outbound);
+    p.no_new_privs = true;
+    let script = format!(
+        "grep -E '^(CapEff|CapPrm|CapAmb|NoNewPrivs)' /proc/self/status; \
+         id -u; \
+         tail -n +3 /proc/net/dev | grep -v ' lo:' | grep -q : && echo network; \
+         timeout 5 bash -c 'echo hi > /dev/tcp/127.0.0.1/{port}' 2>/dev/null && echo reached || echo blocked; \
+         git add -A && git commit --quiet --allow-empty -m sandboxed && echo committed"
+    );
+    let (program, args) = p.command("sh", &["-c".to_string(), script]);
+    let out = ok(&Command::new("setpriv")
+        .args(["--no-new-privs", &program])
+        .args(args)
+        .env("HOME", &p.home)
+        .output()
+        .unwrap());
+    for expected in ["network", "blocked", "committed", "NoNewPrivs:\t1"] {
+        assert!(out.contains(expected), "missing {expected:?} in {out}");
+    }
+    let caps: Vec<&str> = out.lines().filter(|l| l.starts_with("Cap")).collect();
+    assert_eq!(caps.len(), 3, "{out}");
+    assert!(
+        caps.iter().all(|l| l.ends_with("\t0000000000000000")),
+        "{out}"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "a connection from the sandbox reached the host's loopback"
+    );
+}
+
+#[test]
+fn nothing_outlives_the_sandbox() {
+    for (i, (network, no_new_privs)) in [
+        (AgentNetwork::None, false),
+        (AgentNetwork::Outbound, false),
+        (AgentNetwork::Outbound, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if available(network) {
+            nothing_outlives(network, no_new_privs, i as u32);
+        }
+    }
+}
+
+fn nothing_outlives(network: AgentNetwork, no_new_privs: bool, i: u32) {
+    let s = setup();
+    let mut p = profile(&s, network);
+    p.no_new_privs = no_new_privs;
+    let marker = format!("{}", 3000 + (std::process::id() % 1000) + 1000 * i);
     let (program, args) = p.command(
         "sh",
         &[
@@ -345,7 +399,12 @@ fn nothing_outlives_the_sandbox() {
         .env("HOME", &p.home)
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(1000));
+    let running = Command::new("pgrep")
+        .args(["-f", &format!("^sleep {marker}")])
+        .output()
+        .unwrap();
+    assert!(running.status.success(), "the sandbox did not start");
     child.kill().unwrap();
     let _ = child.wait();
     let deadline = Instant::now() + Duration::from_secs(5);

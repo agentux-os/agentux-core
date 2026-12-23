@@ -60,7 +60,10 @@ jobs:
       # scripts/sandbox-real-harnesses.sh, which owners run with their
       # signed-in agents, here with scripted ones in the real sandbox.
       - name: Agent sandbox check, scripted
-        run: bash scripts/sandbox-real-harnesses.sh --fake --bin target/debug
+        run: |
+          bash scripts/sandbox-real-harnesses.sh --fake --bin target/debug
+          # As in a node container (ADR 0032).
+          setpriv --no-new-privs bash scripts/sandbox-real-harnesses.sh --fake --bin target/debug
 
   deny:
     name: dependencies (cargo-deny)

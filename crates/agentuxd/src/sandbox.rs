@@ -73,6 +73,9 @@ pub struct Profile {
     /// Host paths the machine or the user allows, mounted read-only
     /// ([`extra_paths`]); never chosen by a project.
     pub extra_read_only: Vec<PathBuf>,
+    /// Whether the daemon runs with `no-new-privileges`, as in a node
+    /// container (ADR 0032).
+    pub no_new_privs: bool,
     sandbox: HarnessSandbox,
 }
 
@@ -103,6 +106,7 @@ impl Profile {
             git_identity: None,
             other_keys,
             extra_read_only: Vec::new(),
+            no_new_privs: no_new_privs(),
             sandbox,
         })
     }
@@ -284,8 +288,34 @@ impl Profile {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-                pasta.extend(bwrap);
-                ("pasta".to_string(), pasta)
+                if !self.no_new_privs {
+                    pasta.extend(bwrap);
+                    return ("pasta".to_string(), pasta);
+                }
+                // pasta makes itself root in a user namespace and drops its
+                // capabilities. no-new-privileges keeps what it starts from
+                // having them back, and without them bwrap can't map root.
+                // So the namespace is made first, with the user's own id;
+                // pasta only adds the network, and setpriv drops the
+                // capabilities it was given for that: bwrap refuses them.
+                let last = pasta.pop().expect("bwrap");
+                let mut args: Vec<String> = [
+                    "--user",
+                    "--map-current-user",
+                    "--keep-caps",
+                    "pasta",
+                    "--netns-only",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+                args.extend(pasta);
+                push(
+                    &mut args,
+                    &["setpriv", "--ambient-caps=-all", "--inh-caps=-all", &last],
+                );
+                args.extend(bwrap);
+                ("unshare".to_string(), args)
             }
         }
     }
@@ -294,6 +324,9 @@ impl Profile {
     pub fn required_programs(&self) -> &'static [&'static str] {
         match self.network {
             AgentNetwork::None => &["bwrap"],
+            AgentNetwork::Outbound if self.no_new_privs => {
+                &["bwrap", "pasta", "unshare", "setpriv"]
+            }
             AgentNetwork::Outbound => &["bwrap", "pasta"],
         }
     }
@@ -524,6 +557,16 @@ pub fn git_identity(git: &RunGit) -> Option<(String, String)> {
     Some((get("user.name")?, get("user.email")?))
 }
 
+/// Whether this process, so everything it starts, has `no-new-privileges`.
+fn no_new_privs() -> bool {
+    fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status
+            .lines()
+            .filter_map(|line| line.strip_prefix("NoNewPrivs:"))
+            .any(|value| value.trim() == "1")
+    })
+}
+
 /// Whether `program` is on `PATH`.
 pub fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
@@ -560,13 +603,39 @@ mod tests {
 
     #[test]
     fn outbound_runs_bwrap_inside_pasta_without_the_hosts_loopback() {
-        let (program, args) = profile(AgentNetwork::Outbound).command("npx", &["-y".into()]);
+        let mut p = profile(AgentNetwork::Outbound);
+        p.no_new_privs = false;
+        let (program, args) = p.command("npx", &["-y".into()]);
         assert_eq!(program, "pasta");
         assert!(has(&args, &["--no-map-gw"]));
         assert!(has(&args, &["-T", "none"]) && has(&args, &["-U", "none"]));
         assert!(has(&args, &["--", "bwrap"]));
         assert!(!args.iter().any(|a| a == "--unshare-net"));
         assert!(has(&args, &["--", "npx", "-y"]));
+    }
+
+    #[test]
+    fn under_no_new_privileges_pasta_only_adds_the_network() {
+        let mut p = profile(AgentNetwork::Outbound);
+        p.no_new_privs = true;
+        let (program, args) = p.command("npx", &["-y".into()]);
+        assert_eq!(program, "unshare");
+        assert!(has(&args, &["--keep-caps", "pasta", "--netns-only"]));
+        assert!(has(&args, &["--no-map-gw"]));
+        assert!(has(&args, &["-T", "none"]) && has(&args, &["-U", "none"]));
+        // The capabilities are gone before the sandbox starts.
+        assert!(has(
+            &args,
+            &[
+                "--",
+                "setpriv",
+                "--ambient-caps=-all",
+                "--inh-caps=-all",
+                "bwrap"
+            ]
+        ));
+        assert!(has(&args, &["--", "npx", "-y"]));
+        assert!(p.required_programs().contains(&"setpriv"));
     }
 
     #[test]
