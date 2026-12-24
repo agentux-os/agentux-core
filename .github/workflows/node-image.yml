@@ -299,7 +299,7 @@ jobs:
             echo "arm64=$arm64"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: sigstore/cosign-installer@v4.1.2
+      - uses: sigstore/cosign-installer@v4.1.4
 
       - name: Sign manifest list and per-architecture images
         env:
